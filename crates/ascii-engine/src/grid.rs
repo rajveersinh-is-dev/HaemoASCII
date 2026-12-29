@@ -108,8 +108,7 @@ impl CellGrid {
         if y >= self.rows {
             return;
         }
-        let mut cx = x;
-        for ch in text.chars() {
+        for (cx, ch) in (x..).zip(text.chars()) {
             if cx >= self.cols {
                 break;
             }
@@ -117,7 +116,6 @@ impl CellGrid {
             if b != b' ' {
                 self.set(cx, y, b, fg);
             }
-            cx += 1;
         }
     }
 
@@ -126,13 +124,11 @@ impl CellGrid {
         if y >= self.rows {
             return;
         }
-        let mut cx = x;
-        for ch in text.chars() {
+        for (cx, ch) in (x..).zip(text.chars()) {
             if cx >= self.cols {
                 break;
             }
             self.set(cx, y, unicode_to_ascii(ch), fg);
-            cx += 1;
         }
     }
 
@@ -183,6 +179,7 @@ impl CellGrid {
 
     /// Draw a box border using AsciiLive frame styles:
     /// `none`, `panel`, `line`, `round`, `double`, `ascii`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_box(
         &mut self,
         x: usize,

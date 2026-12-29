@@ -240,24 +240,15 @@ fn render_tile(grid: &mut CellGrid, tile: &TileSpec, time: f32, live: &LiveData)
             }
             for d in 1..=days_in_month {
                 if d == today {
-                    row.push_str(&format!(
-                        "[{}]",
-                        if d < 10 {
-                            format!("{d}")
-                        } else {
-                            format!("{d}")
-                        }
-                    ));
                     if d < 10 {
-                        row.pop();
-                        row.pop();
-                        row.push_str(&format!("{d}*"));
-                        row.push(' ');
+                        row.push_str(&format!("{d}* "));
+                    } else {
+                        row.push_str(&format!("[{d}]"));
                     }
                 } else {
                     row.push_str(&format!("{d:2} "));
                 }
-                if (start_col + d as usize) % 7 == 0 {
+                if (start_col + d as usize).is_multiple_of(7) {
                     lines.push(row.trim_end().to_string());
                     row.clear();
                 }

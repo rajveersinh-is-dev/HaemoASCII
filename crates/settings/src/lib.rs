@@ -483,7 +483,10 @@ impl PomodoroState {
             let next = match self.phase {
                 PomodoroPhase::Work => {
                     self.completed_rounds += 1;
-                    if self.completed_rounds % self.rounds_before_long == 0 {
+                    if self
+                        .completed_rounds
+                        .is_multiple_of(self.rounds_before_long)
+                    {
                         PomodoroPhase::LongBreak
                     } else {
                         PomodoroPhase::ShortBreak
@@ -513,11 +516,13 @@ mod tests {
             std::env::temp_dir().join(format!("haemoascii_settings_test_{}", std::process::id()));
         let path = dir.join("settings.json");
 
-        let mut s = AppSettings::default();
-        s.wallpaper = "matrix".into();
-        s.fps_profile = "high".into();
-        s.pet = PetKind::Cat;
-        s.font_size = 16.5;
+        let mut s = AppSettings {
+            wallpaper: "matrix".into(),
+            fps_profile: "high".into(),
+            pet: PetKind::Cat,
+            font_size: 16.5,
+            ..Default::default()
+        };
         s.monitor_wallpapers
             .insert("DISPLAY1".into(), "wald".into());
         s.set_playlist_enabled(true);
@@ -554,9 +559,11 @@ mod tests {
 
     #[test]
     fn day_night_fixed_and_overnight_wrap() {
-        let mut dn = DayNightSettings::default();
-        dn.day_start = "07:00".into();
-        dn.night_start = "19:30".into();
+        let mut dn = DayNightSettings {
+            day_start: "07:00".into(),
+            night_start: "19:30".into(),
+            ..Default::default()
+        };
         assert!(!dn.is_day_fixed(6 * 60 + 59));
         assert!(dn.is_day_fixed(7 * 60));
         assert!(dn.is_day_fixed(12 * 60));

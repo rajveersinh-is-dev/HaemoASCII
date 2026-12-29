@@ -137,6 +137,7 @@ pub struct WallpaperMeta {
     pub description: &'static str,
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn wp(
     id: &'static str,
     name: &'static str,

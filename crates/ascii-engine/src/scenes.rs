@@ -560,9 +560,7 @@ fn render_black_hole(grid: &mut CellGrid, id: &str, t: f32, seed: u32, mouse: &M
                     0.0
                 }
             } else {
-                let flare =
-                    (-(r - 0.5).abs() * 4.2).exp() * (0.65 + 0.35 * (dy.atan2(dx) * 8.0 + t).sin());
-                flare
+                (-(r - 0.5).abs() * 4.2).exp() * (0.65 + 0.35 * (dy.atan2(dx) * 8.0 + t).sin())
             };
             let v = (ring * 0.95 + disk * 0.8).clamp(0.0, 1.0);
             if v > 0.14 {
@@ -1149,9 +1147,8 @@ fn render_desert(grid: &mut CellGrid, _id: &str, t: f32, seed: u32) {
         Rgb::new(225, 138, 62),
         Rgb::new(255, 205, 125),
     ];
-    for layer in 0..3 {
+    for (layer, &col) in pal.iter().enumerate() {
         let base_y = rows as f32 * (0.48 + layer as f32 * 0.16);
-        let col = pal[layer];
         for x in 0..cols {
             let dune = ((x as f32 * 0.09 + t * 0.12 * (layer + 1) as f32 + layer as f32 * 2.0)
                 .sin())
@@ -1307,11 +1304,7 @@ fn render_fire(grid: &mut CellGrid, id: &str, t: f32, seed: u32, mouse: &MouseSt
         Rgb::new(255, 195, 55),
         Rgb::WHITE,
     ];
-    let cx = if candle {
-        cols as f32 * 0.5
-    } else {
-        cols as f32 * 0.5
-    };
+    let cx = cols as f32 * 0.5;
     let half_w = if candle {
         5.0
     } else {
@@ -1807,7 +1800,7 @@ fn render_synthwave(grid: &mut CellGrid, t: f32, _seed: u32) {
             if d < sun_r {
                 let fy = ((y as f32) / horizon.max(1) as f32).clamp(0.0, 1.0);
                 let col = Rgb::new(255, 230, 80).lerp(Rgb::new(255, 45, 145), fy);
-                if (y + (t * 1.5) as usize) % 4 != 0 || fy < 0.4 {
+                if !(y + (t * 1.5) as usize).is_multiple_of(4) || fy < 0.4 {
                     grid.set(x, y, b'=', col);
                 }
             }

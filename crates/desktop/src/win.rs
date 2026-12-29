@@ -177,19 +177,18 @@ mod imp {
         if matches!(
             requested,
             EmbedMode::Auto | EmbedMode::Raised | EmbedMode::RaisedLayered
-        ) {
-            if progman_defview.is_some() {
-                if let Some(w) = progman_workerw {
-                    let mode = if requested == EmbedMode::RaisedLayered {
-                        EmbedMode::RaisedLayered
-                    } else {
-                        EmbedMode::Raised
-                    };
-                    return Ok((w, mode));
-                }
-                if requested == EmbedMode::Raised || requested == EmbedMode::RaisedLayered {
-                    return Ok((progman, requested));
-                }
+        ) && progman_defview.is_some()
+        {
+            if let Some(w) = progman_workerw {
+                let mode = if requested == EmbedMode::RaisedLayered {
+                    EmbedMode::RaisedLayered
+                } else {
+                    EmbedMode::Raised
+                };
+                return Ok((w, mode));
+            }
+            if requested == EmbedMode::Raised || requested == EmbedMode::RaisedLayered {
+                return Ok((progman, requested));
             }
         }
 
@@ -633,8 +632,10 @@ mod imp {
                         u32,
                     ) -> BOOL;
                     let func: FnMem = unsafe { std::mem::transmute(sym) };
-                    let mut pmc = ProcessMemoryCountersEx::default();
-                    pmc.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+                    let mut pmc = ProcessMemoryCountersEx {
+                        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+                        ..Default::default()
+                    };
                     if unsafe { func(GetCurrentProcess(), &mut pmc, pmc.cb) }.as_bool() {
                         working_set_mb = pmc.working_set_size as f32 / (1024.0 * 1024.0);
                         private_mb = pmc.private_usage as f32 / (1024.0 * 1024.0);

@@ -296,6 +296,7 @@ impl GpuRenderer {
     }
 
     /// Upload cell data & uniforms and record the single fullscreen-triangle draw call.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_frame(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
