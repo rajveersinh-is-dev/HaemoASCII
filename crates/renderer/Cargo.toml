@@ -1,0 +1,13 @@
+[package]
+name = "renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haemocore = { path = "../haemocore" }
+ascii-engine = { path = "../ascii-engine" }
+bytemuck.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+image.workspace = true

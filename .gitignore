@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.tmp
+*.log
+*.pdb
+*.zip
+*.png
+!docs/*.png
+!assets/*.png
+.DS_Store
+Thumbs.db

@@ -1,0 +1,10 @@
+[package]
+name = "media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haemocore = { path = "../haemocore" }
+ascii-engine = { path = "../ascii-engine" }
+image.workspace = true

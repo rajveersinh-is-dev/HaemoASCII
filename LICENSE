@@ -1,0 +1,27 @@
+HaemoASCII — High-Performance Rust Remake of AsciiLive
+
+License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+(CC BY-NC-SA 4.0)
+
+Full license text: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+
+Attribution & Notice:
+HaemoASCII is an independent Rust reimplementation inspired by and compatible
+with AsciiLive (https://github.com/samet04/AsciiLive), Copyright (c) 2026
+AsciiLive contributors, originally licensed under CC BY-NC-SA 4.0.
+
+HaemoASCII is NOT the official AsciiLive project and is NOT endorsed by its
+author. Third-party Rust crate dependencies remain licensed under their
+respective open-source licenses (MIT / Apache-2.0 / BSD-3-Clause / etc.) as
+declared in Cargo.lock.
+
+You are free to:
+- Share — copy and redistribute the material in any medium or format
+- Adapt — remix, transform, and build upon the material
+
+Under the following terms:
+- Attribution — You must give appropriate credit, provide a link to the license,
+  and indicate if changes were made.
+- NonCommercial — You may not use the material for commercial purposes.
+- ShareAlike — If you remix, transform, or build upon the material, you must
+  distribute your contributions under the same license as the original.

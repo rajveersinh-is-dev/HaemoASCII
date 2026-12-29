@@ -1,0 +1,1158 @@
+use ascii_engine::{
+    find_wallpaper, render_layout, Category, CellGrid, PetOverlay, SceneEngine, TileBox,
+    ALL_WALLPAPERS,
+};
+use community::{
+    check_latest_release, parse_community_index, CommunityIndex, UpdateInfo,
+    DEFAULT_COMMUNITY_INDEX_URL,
+};
+use desktop::{
+    enumerate_monitors, virtual_screen, Autostart, EmbedMode, PerfMonitor, ScreenSaverArgs,
+    SystemStats,
+};
+use eframe::egui;
+use haemocore::{
+    tr, CharLook, ColorTheme, Lang, LayoutDoc, LayoutEnvelope, LiveData, MouseState, PetKind,
+    PomodoroSnapshot, TileSpec, TileType, UiKey,
+};
+use media::{export_gif_clip, PhotoEffects, PhotoWallpaper};
+use renderer::CpuRasterizer;
+use settings::{AppSettings, PomodoroState};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Library,
+    Editor,
+    Schedule,
+    Community,
+    Settings,
+}
+
+fn main() -> eframe::Result<()> {
+    let args = ScreenSaverArgs::parse_env();
+
+    if args.preview_hwnd.is_some() {
+        return Ok(());
+    }
+    if args.benchmark {
+        run_benchmark(args.quick);
+        return Ok(());
+    }
+    if let Some((id, out)) = &args.render_preview {
+        if let Err(e) = render_preview_png(id, out) {
+            eprintln!("Render error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let is_screensaver = args.screensaver;
+    let mut app_settings = AppSettings::load();
+    if let Some(id) = args.wallpaper {
+        if find_wallpaper(&id).is_some() {
+            app_settings.wallpaper = id;
+        }
+    }
+
+    let native_options = if is_screensaver {
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("HaemoASCII Screensaver")
+                .with_fullscreen(true)
+                .with_decorations(false),
+            ..Default::default()
+        }
+    } else {
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("HaemoASCII — Native Rust ASCII Live Wallpaper")
+                .with_inner_size([1280.0, 800.0])
+                .with_min_inner_size([920.0, 600.0]),
+            ..Default::default()
+        }
+    };
+
+    eframe::run_native(
+        "HaemoASCII",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(HaemoApp::new(cc, app_settings, is_screensaver)))),
+    )
+}
+
+fn render_preview_png(wallpaper_id: &str, out_path: &str) -> Result<(), String> {
+    let mut engine = SceneEngine::new(wallpaper_id);
+    engine.time = 2.4;
+    let mut grid = CellGrid::new(120, 42);
+    let live = demo_live_data();
+    let mouse = MouseState {
+        x: 0.55,
+        y: 0.45,
+        inside: true,
+        down: false,
+        click_pulse: 0.0,
+    };
+    if wallpaper_id == "kacheln" {
+        let layout = LayoutDoc::default_layout();
+        render_layout(&mut grid, &layout, engine.time, &live, &mouse);
+    } else {
+        engine.render(&mut grid, &live, &mouse);
+    }
+    let mut rast = CpuRasterizer::new();
+    rast.rasterize(&grid, 8, 14, haemocore::PostEffects::default());
+    rast.save_png(std::path::Path::new(out_path))?;
+    println!("Saved {out_path} ({}x{})", rast.width, rast.height);
+    Ok(())
+}
+
+fn demo_live_data() -> LiveData {
+    let mut live = LiveData::default();
+    live.system.cpu_pct = 14.0;
+    live.system.ram_pct = 42.0;
+    live.system.ram_used_gb = 6.6;
+    live.system.ram_total_gb = 15.7;
+    live.system.disk_pct = 58.0;
+    live.system.battery_pct = 92.0;
+    live.system.charging = true;
+    live.media.title = "Midnight Terminal".into();
+    live.media.artist = "HaemoASCII".into();
+    live.media.playing = true;
+    live.media.position_sec = 74.0;
+    live.media.duration_sec = 212.0;
+    for (i, b) in live.audio_bands.iter_mut().enumerate() {
+        let x = i as f32 / 48.0;
+        *b = (0.35 + 0.5 * (x * 11.0).sin().abs() * (1.0 - x * 0.5)).clamp(0.0, 1.0);
+    }
+    live.has_audio = true;
+    live
+}
+
+fn run_benchmark(quick: bool) {
+    let start = Instant::now();
+    let profiles: &[&str] = if quick {
+        &["matrix", "torus", "kacheln", "polarlicht"]
+    } else {
+        &[
+            "matrix",
+            "torus",
+            "polarlicht",
+            "kirschbluete",
+            "kacheln",
+            "spiel-schlange",
+            "musik",
+            "plasma",
+        ]
+    };
+    let frames = if quick { 40usize } else { 150usize };
+    let mut grid = CellGrid::new(120, 40);
+    let mut rast = CpuRasterizer::new();
+    let live = demo_live_data();
+    let mouse = MouseState {
+        x: 0.5,
+        y: 0.5,
+        inside: true,
+        down: false,
+        click_pulse: 0.0,
+    };
+    let layout = LayoutDoc::default_layout();
+    let mut engine = SceneEngine::new("matrix");
+    let fx = haemocore::PostEffects {
+        scan: 0.25,
+        vignette: 0.3,
+        glow: 0.45,
+        ..Default::default()
+    };
+
+    let init_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "HaemoASCII Headless Benchmark ({}x{} grid, {frames} frames/profile)",
+        grid.cols, grid.rows
+    );
+    println!("Init time: {init_ms:.2} ms");
+    println!(
+        "{:<18} {:>12} {:>12} {:>12}",
+        "Wallpaper", "Scene (ms)", "Rast (ms)", "Total FPS"
+    );
+    println!("{}", "-".repeat(58));
+
+    let mut perf = PerfMonitor::new();
+    for &id in profiles {
+        engine.set_wallpaper(id);
+        let t_scene0 = Instant::now();
+        for f in 0..frames {
+            engine.time = f as f32 * (1.0 / 60.0);
+            if id == "kacheln" {
+                render_layout(&mut grid, &layout, engine.time, &live, &mouse);
+            } else {
+                engine.render(&mut grid, &live, &mouse);
+            }
+        }
+        let scene_ms = (t_scene0.elapsed().as_secs_f64() * 1000.0) / frames as f64;
+
+        let t_rast0 = Instant::now();
+        let rast_n = frames.min(30);
+        for _ in 0..rast_n {
+            let _ = rast.rasterize(&grid, 6, 10, fx);
+        }
+        let rast_ms = (t_rast0.elapsed().as_secs_f64() * 1000.0) / rast_n as f64;
+        let fps = 1000.0 / (scene_ms + rast_ms).max(0.001);
+        println!("{id:<18} {scene_ms:>12.3} {rast_ms:>12.3} {fps:>12.1}");
+    }
+
+    let snap = perf.sample();
+    println!("{}", "-".repeat(58));
+    println!(
+        "Process Working Set: {:.1} MB | Private: {:.1} MB | Catalog: {} wallpapers",
+        snap.working_set_mb,
+        snap.private_mb,
+        ALL_WALLPAPERS.len()
+    );
+}
+
+struct HaemoApp {
+    settings: AppSettings,
+    tab: NavTab,
+    search: String,
+    category_filter: Option<Category>,
+    engine: SceneEngine,
+    grid: CellGrid,
+    rast: CpuRasterizer,
+    preview_tex: Option<egui::TextureHandle>,
+    thumb_cache: HashMap<String, egui::TextureHandle>,
+    pet: PetOverlay,
+    pomodoro: PomodoroState,
+    sys_stats: SystemStats,
+    perf: PerfMonitor,
+    live: LiveData,
+    last_stats_poll: Instant,
+    last_frame_gen: Instant,
+    last_playlist_step: Instant,
+    mouse: MouseState,
+    tile_boxes: Vec<TileBox>,
+    selected_tile: Option<usize>,
+    dragging_tile: Option<usize>,
+    photo_wallpaper: Option<PhotoWallpaper>,
+    status_toast: Option<(String, Instant)>,
+    community_index: Option<CommunityIndex>,
+    community_status: String,
+    update_info: Option<UpdateInfo>,
+    update_status: String,
+    is_screensaver: bool,
+    start_time: Instant,
+    autostart_enabled: bool,
+    frame_counter: u64,
+    last_fps_ms: f32,
+}
+
+impl HaemoApp {
+    fn new(_cc: &eframe::CreationContext<'_>, settings: AppSettings, is_screensaver: bool) -> Self {
+        let mut engine = SceneEngine::new(&settings.wallpaper);
+        engine.layout = settings.layout.clone();
+        let pet = PetOverlay::new(settings.pet);
+        let autostart_enabled = Autostart::is_enabled();
+        Self {
+            settings,
+            tab: NavTab::Library,
+            search: String::new(),
+            category_filter: None,
+            engine,
+            grid: CellGrid::new(96, 36),
+            rast: CpuRasterizer::new(),
+            preview_tex: None,
+            thumb_cache: HashMap::new(),
+            pet,
+            pomodoro: PomodoroState::default(),
+            sys_stats: SystemStats::new(),
+            perf: PerfMonitor::new(),
+            live: LiveData::default(),
+            last_stats_poll: Instant::now() - Duration::from_secs(5),
+            last_frame_gen: Instant::now() - Duration::from_secs(1),
+            last_playlist_step: Instant::now(),
+            mouse: MouseState::default(),
+            tile_boxes: Vec::new(),
+            selected_tile: Some(0),
+            dragging_tile: None,
+            photo_wallpaper: None,
+            status_toast: None,
+            community_index: None,
+            community_status: "Click Refresh to load the static AsciiLive community index.".into(),
+            update_info: None,
+            update_status: String::new(),
+            is_screensaver,
+            start_time: Instant::now(),
+            autostart_enabled,
+            frame_counter: 0,
+            last_fps_ms: 0.0,
+        }
+    }
+
+    fn lang(&self) -> Lang {
+        Lang::from_code(&self.settings.language)
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.layout = self.engine.layout.clone();
+        match self.settings.save() {
+            Ok(()) => self.toast("Settings saved"),
+            Err(e) => self.toast(format!("Save error: {e}")),
+        }
+    }
+
+    fn select_wallpaper(&mut self, id: &str) {
+        self.settings.wallpaper = id.to_string();
+        self.engine.set_wallpaper(id);
+        self.photo_wallpaper = None;
+        self.preview_tex = None;
+        let _ = self.settings.save();
+    }
+
+    fn step_playlist(&mut self, dir: isize) {
+        let len = self.settings.playlist.items.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.settings.playlist.current_index as isize;
+        let next = (cur + dir).rem_euclid(len as isize) as usize;
+        self.settings.playlist.current_index = next;
+        let next_id = self.settings.playlist.items[next].clone();
+        self.select_wallpaper(&next_id);
+        self.last_playlist_step = Instant::now();
+    }
+
+    fn poll_live_data(&mut self) {
+        if self.last_stats_poll.elapsed() >= Duration::from_secs(1) {
+            self.live.system = self.sys_stats.sample();
+            self.pomodoro.tick(1.0);
+            self.live.pomodoro = PomodoroSnapshot {
+                running: self.pomodoro.running,
+                elapsed_sec: self.pomodoro.elapsed_sec,
+            };
+            self.last_stats_poll = Instant::now();
+        }
+
+        if self.settings.playlist.enabled && !self.settings.day_night.enabled {
+            let interval = self.settings.playlist.interval_minutes.max(1) as u64 * 60;
+            if self.last_playlist_step.elapsed() >= Duration::from_secs(interval) {
+                self.step_playlist(1);
+            }
+        }
+    }
+
+    fn update_preview_frame(&mut self, ctx: &egui::Context) {
+        let target_fps = self.settings.target_fps().max(1) as f32;
+        let frame_interval = Duration::from_secs_f32(1.0 / target_fps);
+        if self.settings.paused || self.last_frame_gen.elapsed() < frame_interval {
+            return;
+        }
+        let dt = self.last_frame_gen.elapsed().as_secs_f32().clamp(0.0, 0.1) * self.settings.speed;
+        self.last_frame_gen = Instant::now();
+        let t0 = Instant::now();
+
+        self.engine.time += dt;
+        let cols = (96.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
+        let rows = (36.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
+        self.grid.resize(cols.clamp(48, 160), rows.clamp(20, 64));
+
+        if let Some(photo) = &self.photo_wallpaper {
+            photo.render_into(
+                &mut self.grid,
+                self.settings.char_look,
+                PhotoEffects {
+                    water: true,
+                    ..Default::default()
+                },
+                self.engine.time,
+            );
+        } else if self.tab == NavTab::Editor || self.settings.wallpaper == "kacheln" {
+            self.tile_boxes = render_layout(
+                &mut self.grid,
+                &self.engine.layout,
+                self.engine.time,
+                &self.live,
+                &self.mouse,
+            );
+        } else {
+            self.engine.render(&mut self.grid, &self.live, &self.mouse);
+        }
+
+        if self.settings.pet != PetKind::None {
+            self.pet.kind = self.settings.pet;
+            self.pet.update(dt, &self.mouse, false);
+            self.pet.render(&mut self.grid, self.engine.time);
+        }
+
+        self.grid
+            .apply_look_and_theme(self.settings.char_look, &self.settings.color_theme);
+
+        self.rast
+            .rasterize(&self.grid, 6, 10, self.settings.post_effects);
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [self.rast.width as usize, self.rast.height as usize],
+            &self.rast.rgba,
+        );
+        if let Some(tex) = &mut self.preview_tex {
+            tex.set(img, egui::TextureOptions::LINEAR);
+        } else {
+            self.preview_tex =
+                Some(ctx.load_texture("haemo_preview", img, egui::TextureOptions::LINEAR));
+        }
+
+        self.frame_counter += 1;
+        self.last_fps_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn get_or_render_thumb(&mut self, ctx: &egui::Context, id: &str) -> egui::TextureHandle {
+        if let Some(tex) = self.thumb_cache.get(id) {
+            return tex.clone();
+        }
+        // Bounded thumbnail cache (max 48 entries)
+        if self.thumb_cache.len() >= 48 {
+            self.thumb_cache.clear();
+        }
+        let mut temp_engine = SceneEngine::new(id);
+        temp_engine.time = 1.6;
+        let mut temp_grid = CellGrid::new(40, 14);
+        temp_engine.render(&mut temp_grid, &self.live, &MouseState::default());
+        let mut temp_rast = CpuRasterizer::new();
+        temp_rast.rasterize(&temp_grid, 4, 7, haemocore::PostEffects::default());
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [temp_rast.width as usize, temp_rast.height as usize],
+            &temp_rast.rgba,
+        );
+        let tex = ctx.load_texture(format!("thumb_{id}"), img, egui::TextureOptions::LINEAR);
+        self.thumb_cache.insert(id.to_string(), tex.clone());
+        tex
+    }
+
+    fn export_gif(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("GIF Animation", &["gif"])
+            .set_file_name(format!("{}.gif", self.settings.wallpaper))
+            .save_file()
+        else {
+            return;
+        };
+        let mut frames = Vec::new();
+        let mut engine = SceneEngine::new(&self.settings.wallpaper);
+        let mut grid = CellGrid::new(64, 24);
+        let mut rast = CpuRasterizer::new();
+        for i in 0..20 {
+            engine.time = i as f32 * 0.1;
+            engine.render(&mut grid, &self.live, &MouseState::default());
+            let rgba = rast
+                .rasterize(&grid, 5, 8, self.settings.post_effects)
+                .to_vec();
+            frames.push(rgba);
+        }
+        match export_gif_clip(&path, &frames, rast.width, rast.height, 80) {
+            Ok(()) => self.toast(format!("Exported GIF to {}", path.display())),
+            Err(e) => self.toast(format!("GIF export failed: {e}")),
+        }
+    }
+
+    fn import_photo(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        match PhotoWallpaper::load_file(&path) {
+            Ok(photo) => {
+                self.photo_wallpaper = Some(photo);
+                self.toast(format!("Imported {}", path.display()));
+            }
+            Err(e) => self.toast(format!("Import failed: {e}")),
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.heading(
+                egui::RichText::new("HAEMO//ASCII")
+                    .strong()
+                    .color(egui::Color32::from_rgb(255, 92, 92)),
+            );
+            ui.label(egui::RichText::new("v0.1.0 • Pure Rust").weak().small());
+            ui.separator();
+
+            for (tab, label) in [
+                (NavTab::Library, tr(lang, UiKey::Library)),
+                (NavTab::Editor, tr(lang, UiKey::Editor)),
+                (NavTab::Schedule, "Playlist / Day-Night"),
+                (NavTab::Community, tr(lang, UiKey::Community)),
+                (NavTab::Settings, tr(lang, UiKey::Settings)),
+            ] {
+                let selected = self.tab == tab;
+                if ui.selectable_label(selected, label).clicked() {
+                    self.tab = tab;
+                }
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                let pause_lbl = if self.settings.paused {
+                    tr(lang, UiKey::Resume)
+                } else {
+                    tr(lang, UiKey::Pause)
+                };
+                if ui.button(pause_lbl).clicked() {
+                    self.settings.paused = !self.settings.paused;
+                }
+                if ui.button("Next").clicked() {
+                    self.step_playlist(1);
+                }
+            });
+
+            if ui.button(tr(lang, UiKey::ImportPhoto)).clicked() {
+                self.import_photo();
+            }
+            if ui.button(tr(lang, UiKey::ExportGif)).clicked() {
+                self.export_gif();
+            }
+
+            ui.separator();
+            ui.label(egui::RichText::new(format!("Active: {}", self.settings.wallpaper)).small());
+            ui.label(
+                egui::RichText::new(format!("Frame: {:.2} ms", self.last_fps_ms))
+                    .small()
+                    .weak(),
+            );
+            if let Some(meta) = find_wallpaper(&self.settings.wallpaper) {
+                ui.label(
+                    egui::RichText::new(format!("Category: {:?}", meta.category))
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+    }
+
+    fn render_live_preview_box(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        if let Some(tex) = &self.preview_tex {
+            let avail_w = ui.available_width();
+            let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
+            let h = max_h.min(avail_w / aspect.max(0.5));
+            let w = (h * aspect).min(avail_w);
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
+            ui.painter().image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+
+            if let Some(pos) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
+                self.mouse.x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                self.mouse.y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                self.mouse.inside = true;
+            } else {
+                self.mouse.inside = false;
+            }
+            self.mouse.down = resp.is_pointer_button_down_on();
+            if resp.clicked() {
+                self.mouse.click_pulse = 1.0;
+            } else {
+                self.mouse.click_pulse = (self.mouse.click_pulse - 0.08).max(0.0);
+            }
+
+            if self.tab == NavTab::Editor {
+                for (idx, b) in self.tile_boxes.iter().enumerate() {
+                    let tr = egui::Rect::from_min_max(
+                        egui::pos2(
+                            rect.left() + b.x0 * rect.width(),
+                            rect.top() + b.y0 * rect.height(),
+                        ),
+                        egui::pos2(
+                            rect.left() + b.x1 * rect.width(),
+                            rect.top() + b.y1 * rect.height(),
+                        ),
+                    );
+                    let stroke_color = if self.selected_tile == Some(idx) {
+                        egui::Color32::from_rgb(255, 190, 60)
+                    } else {
+                        egui::Color32::from_rgba_premultiplied(120, 200, 255, 110)
+                    };
+                    ui.painter().rect_stroke(
+                        tr,
+                        2.0,
+                        egui::Stroke::new(1.5_f32, stroke_color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                if resp.drag_started() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let nx = (pos.x - rect.left()) / rect.width().max(1.0);
+                        let ny = (pos.y - rect.top()) / rect.height().max(1.0);
+                        self.dragging_tile = self
+                            .tile_boxes
+                            .iter()
+                            .position(|b| nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
+                        if self.dragging_tile.is_some() {
+                            self.selected_tile = self.dragging_tile;
+                        }
+                    }
+                }
+                if resp.dragged() {
+                    if let Some(idx) = self.dragging_tile {
+                        if let Some(tile) = self.engine.layout.tiles.get_mut(idx) {
+                            let delta = resp.drag_delta();
+                            tile.x = (tile.x + delta.x / rect.width().max(1.0)).clamp(0.05, 0.95);
+                            tile.y = (tile.y + delta.y / rect.height().max(1.0)).clamp(0.05, 0.95);
+                            if (tile.x - 0.5).abs() < 0.015 {
+                                tile.x = 0.5;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(rect.center().x, rect.top()),
+                                        egui::pos2(rect.center().x, rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(255, 100, 100),
+                                    ),
+                                );
+                            }
+                            if (tile.y - 0.5).abs() < 0.015 {
+                                tile.y = 0.5;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(rect.left(), rect.center().y),
+                                        egui::pos2(rect.right(), rect.center().y),
+                                    ],
+                                    egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(255, 100, 100),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.dragging_tile = None;
+                }
+            }
+        }
+    }
+
+    fn render_library_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.render_live_preview_box(ui, 260.0);
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.text_edit_singleline(&mut self.search);
+            ui.label(format!("{} built-in wallpapers", ALL_WALLPAPERS.len()));
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.category_filter.is_none(), "All")
+                .clicked()
+            {
+                self.category_filter = None;
+            }
+            for &cat in Category::ALL {
+                if ui
+                    .selectable_label(self.category_filter == Some(cat), format!("{cat:?}"))
+                    .clicked()
+                {
+                    self.category_filter = Some(cat);
+                }
+            }
+        });
+        ui.separator();
+
+        let query = self.search.trim().to_ascii_lowercase();
+        let filtered: Vec<_> = ALL_WALLPAPERS
+            .iter()
+            .filter(|w| self.category_filter.is_none_or(|c| w.category == c))
+            .filter(|w| {
+                query.is_empty()
+                    || w.id.contains(&query)
+                    || w.name.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for wp in filtered {
+                    let is_active = self.settings.wallpaper == wp.id;
+                    let thumb = self.get_or_render_thumb(ctx, wp.id);
+                    let frame = egui::Frame::group(ui.style()).stroke(if is_active {
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 92, 92))
+                    } else {
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70))
+                    });
+                    frame.show(ui, |ui| {
+                        ui.set_width(172.0);
+                        ui.image((thumb.id(), egui::vec2(160.0, 92.0)));
+                        ui.label(egui::RichText::new(wp.name).strong());
+                        let mut flags = String::new();
+                        if wp.supports_mouse {
+                            flags.push_str("M ");
+                        }
+                        if wp.supports_audio {
+                            flags.push_str("A ");
+                        }
+                        if wp.is_game {
+                            flags.push_str("G ");
+                        }
+                        if wp.is_editor {
+                            flags.push_str("E ");
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{} {flags}", wp.id))
+                                .small()
+                                .weak(),
+                        );
+                        if ui
+                            .button(if is_active { "Active" } else { "Apply" })
+                            .clicked()
+                        {
+                            self.select_wallpaper(wp.id);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn render_editor_tab(&mut self, ui: &mut egui::Ui) {
+        self.render_live_preview_box(ui, 340.0);
+        ui.separator();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Templates:");
+            for (name, doc) in LayoutDoc::templates() {
+                if ui.button(name).clicked() {
+                    self.engine.layout = doc;
+                    self.selected_tile = Some(0);
+                }
+            }
+            if ui.button("Export .asciilive").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("AsciiLive Layout", &["asciilive", "json"])
+                    .set_file_name("layout.asciilive")
+                    .save_file()
+                {
+                    let env = LayoutEnvelope::from_layout("Custom Layout", &self.engine.layout);
+                    match env
+                        .to_json_pretty()
+                        .and_then(|j| std::fs::write(&path, j).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => self.toast("Exported .asciilive layout"),
+                        Err(e) => self.toast(format!("Export error: {e}")),
+                    }
+                }
+            }
+            if ui.button("Import .asciilive").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("AsciiLive Layout", &["asciilive", "json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path).map(|s| LayoutEnvelope::parse_json(&s)) {
+                        Ok(Ok(env)) => {
+                            self.engine.layout = env.layout;
+                            self.selected_tile = Some(0);
+                            self.toast("Imported layout");
+                        }
+                        Ok(Err(e)) => self.toast(e),
+                        Err(e) => self.toast(format!("Read error: {e}")),
+                    }
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("BG Style:");
+            for st in [
+                "sterne", "verlauf", "punkte", "regen", "wellen", "matrix", "leer",
+            ] {
+                if ui
+                    .selectable_label(self.engine.layout.bg.style == st, st)
+                    .clicked()
+                {
+                    self.engine.layout.bg.style = st.into();
+                }
+            }
+            ui.label("Dim:");
+            ui.add(egui::Slider::new(&mut self.engine.layout.bg.dim, 0.1..=1.0));
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Add Tile:");
+            for &tt in TileType::ALL {
+                if ui.button(tt.display_name()).clicked() {
+                    let id = format!("t_{}", self.engine.layout.tiles.len() + 1);
+                    self.engine
+                        .layout
+                        .tiles
+                        .push(TileSpec::new(id, tt, 0.5, 0.5));
+                    self.selected_tile = Some(self.engine.layout.tiles.len() - 1);
+                }
+            }
+        });
+
+        ui.separator();
+        let mut to_remove = None;
+        for (idx, tile) in self.engine.layout.tiles.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.selected_tile == Some(idx),
+                        format!("{} ({})", tile.tile_type.display_name(), tile.id),
+                    )
+                    .clicked()
+                {
+                    self.selected_tile = Some(idx);
+                }
+                ui.label("Frame:");
+                egui::ComboBox::from_id_salt(format!("frame_{idx}"))
+                    .selected_text(&tile.frame)
+                    .show_ui(ui, |ui| {
+                        for f in ["none", "panel", "line", "round", "double", "ascii"] {
+                            ui.selectable_value(&mut tile.frame, f.into(), f);
+                        }
+                    });
+                ui.add(egui::Slider::new(&mut tile.x, 0.05..=0.95).prefix("x:"));
+                ui.add(egui::Slider::new(&mut tile.y, 0.05..=0.95).prefix("y:"));
+                if ui.button("Delete").clicked() {
+                    to_remove = Some(idx);
+                }
+            });
+        }
+        if let Some(idx) = to_remove {
+            self.engine.layout.tiles.remove(idx);
+            self.selected_tile = None;
+        }
+        if ui.button("Save Layout").clicked() {
+            self.save_settings();
+        }
+    }
+
+    fn render_schedule_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Playlist");
+        let mut pl_enabled = self.settings.playlist.enabled;
+        if ui
+            .checkbox(&mut pl_enabled, "Enable Playlist Rotation")
+            .changed()
+        {
+            self.settings.set_playlist_enabled(pl_enabled);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Interval (min):");
+            ui.add(
+                egui::DragValue::new(&mut self.settings.playlist.interval_minutes).range(1..=1440),
+            );
+            ui.checkbox(&mut self.settings.playlist.shuffle, "Shuffle");
+            if ui.button("Add Current Wallpaper").clicked()
+                && !self
+                    .settings
+                    .playlist
+                    .items
+                    .contains(&self.settings.wallpaper)
+            {
+                self.settings
+                    .playlist
+                    .items
+                    .push(self.settings.wallpaper.clone());
+            }
+        });
+        for (i, item) in self.settings.playlist.items.clone().iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}. {item}", i + 1));
+                if ui.button("Remove").clicked() {
+                    self.settings.playlist.items.remove(i);
+                }
+            });
+        }
+
+        ui.separator();
+        ui.heading("Day / Night Schedule");
+        let mut dn_enabled = self.settings.day_night.enabled;
+        if ui
+            .checkbox(&mut dn_enabled, "Enable Day / Night Switching")
+            .changed()
+        {
+            self.settings.set_day_night_enabled(dn_enabled);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Day Start:");
+            ui.text_edit_singleline(&mut self.settings.day_night.day_start);
+            ui.label("Night Start:");
+            ui.text_edit_singleline(&mut self.settings.day_night.night_start);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Day Wallpaper:");
+            ui.text_edit_singleline(&mut self.settings.day_night.day_wallpaper);
+            ui.label("Night Wallpaper:");
+            ui.text_edit_singleline(&mut self.settings.day_night.night_wallpaper);
+        });
+        if ui.button("Save Schedule").clicked() {
+            self.save_settings();
+        }
+    }
+
+    fn render_community_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Community Gallery");
+        ui.label(format!(
+            "Static index URL: {DEFAULT_COMMUNITY_INDEX_URL} (fetched only on demand)."
+        ));
+        if ui.button("Parse Sample / Check Schema").clicked() {
+            let sample = r#"{"version":1,"updated":"2026-12-29","items":[]}"#;
+            match parse_community_index(sample) {
+                Ok(idx) => {
+                    self.community_status = format!("Schema ready ({} items).", idx.items.len());
+                    self.community_index = Some(idx);
+                }
+                Err(e) => self.community_status = e,
+            }
+        }
+        ui.label(&self.community_status);
+        ui.separator();
+        if let Some(idx) = &self.community_index {
+            for entry in &idx.items {
+                ui.group(|ui| {
+                    ui.label(egui::RichText::new(&entry.name).strong());
+                    ui.label(
+                        egui::RichText::new(format!("id: {} • author: {}", entry.id, entry.author))
+                            .small()
+                            .weak(),
+                    );
+                });
+            }
+        }
+    }
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Appearance & Renderer");
+        ui.horizontal(|ui| {
+            ui.label("Character Look:");
+            egui::ComboBox::from_id_salt("look_cb")
+                .selected_text(self.settings.char_look.display_name())
+                .show_ui(ui, |ui| {
+                    for &look in CharLook::ALL {
+                        ui.selectable_value(
+                            &mut self.settings.char_look,
+                            look,
+                            look.display_name(),
+                        );
+                    }
+                });
+
+            ui.label("Color Theme:");
+            let cur_theme_id = self.settings.color_theme.id();
+            egui::ComboBox::from_id_salt("theme_cb")
+                .selected_text(if cur_theme_id.is_empty() {
+                    "Original"
+                } else {
+                    cur_theme_id.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    for &(id, label, _) in ColorTheme::PRESETS {
+                        let t = ColorTheme::from_str_id(id);
+                        ui.selectable_value(&mut self.settings.color_theme, t, label);
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("FPS Profile:");
+            for p in ["saver", "balanced", "smooth", "max"] {
+                ui.selectable_value(&mut self.settings.fps_profile, p.into(), p);
+            }
+            ui.label(format!("({} FPS)", self.settings.target_fps()));
+        });
+
+        ui.add(egui::Slider::new(&mut self.settings.font_size, 8.0..=32.0).text("Font Size"));
+        ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).text("Animation Speed"));
+        ui.add(egui::Slider::new(&mut self.settings.post_effects.glow, 0.0..=1.0).text("Glow"));
+        ui.add(
+            egui::Slider::new(&mut self.settings.post_effects.scan, 0.0..=1.0).text("Scanlines"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.settings.post_effects.curve, 0.0..=1.0)
+                .text("CRT Curvature"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.settings.post_effects.chroma, 0.0..=1.0)
+                .text("Chromatic Aberration"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.settings.post_effects.vignette, 0.0..=1.0).text("Vignette"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.settings.post_effects.grain, 0.0..=1.0).text("Film Grain"),
+        );
+        ui.add(egui::Slider::new(&mut self.settings.post_effects.glitch, 0.0..=1.0).text("Glitch"));
+
+        ui.horizontal(|ui| {
+            ui.label("Desktop Pet:");
+            for (kind, name) in [
+                (PetKind::None, "None"),
+                (PetKind::Cat, "Cat"),
+                (PetKind::Goldfish, "Goldfish"),
+            ] {
+                ui.selectable_value(&mut self.settings.pet, kind, name);
+            }
+            ui.label("Language:");
+            egui::ComboBox::from_id_salt("lang_cb")
+                .selected_text(self.lang().native_name())
+                .show_ui(ui, |ui| {
+                    for &l in Lang::ALL {
+                        ui.selectable_value(
+                            &mut self.settings.language,
+                            l.code().into(),
+                            l.native_name(),
+                        );
+                    }
+                });
+        });
+
+        ui.separator();
+        ui.heading("Windows Integration");
+        ui.horizontal(|ui| {
+            ui.label("Embed Mode:");
+            for m in [
+                EmbedMode::Auto,
+                EmbedMode::Classic,
+                EmbedMode::Raised,
+                EmbedMode::RaisedLayered,
+                EmbedMode::Window,
+            ] {
+                ui.selectable_value(
+                    &mut self.settings.embed_mode,
+                    m.id().into(),
+                    format!("{m:?}"),
+                );
+            }
+        });
+        ui.checkbox(
+            &mut self.settings.pause_on_fullscreen,
+            "Pause on fullscreen app",
+        );
+        ui.checkbox(
+            &mut self.settings.pause_when_covered,
+            "Pause when desktop covered (≥96%)",
+        );
+        ui.checkbox(&mut self.settings.pause_on_battery, "Pause on battery");
+        ui.checkbox(&mut self.settings.span, "Span across all monitors");
+        if ui
+            .checkbox(&mut self.autostart_enabled, "Start with Windows")
+            .changed()
+        {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("haemoascii.exe"));
+            let _ = Autostart::set_enabled(self.autostart_enabled, &exe.to_string_lossy());
+        }
+
+        let mons = enumerate_monitors();
+        let vs = virtual_screen();
+        ui.label(format!(
+            "Monitors detected: {} (virtual {}x{})",
+            mons.len(),
+            vs.width(),
+            vs.height()
+        ));
+
+        ui.separator();
+        ui.heading("Performance & Updates");
+        let p = self.perf.sample();
+        ui.label(format!(
+            "App Working Set: {:.1} MB | Private: {:.1} MB | App CPU: {:.1}% | System RAM: {:.1}% | System CPU: {:.1}%",
+            p.working_set_mb, p.private_mb, p.cpu_pct, self.live.system.ram_pct, self.live.system.cpu_pct
+        ));
+        ui.horizontal(|ui| {
+            if ui.button("Save Settings").clicked() {
+                self.save_settings();
+            }
+            if ui.button("Check for Updates").clicked() {
+                match check_latest_release(env!("CARGO_PKG_VERSION")) {
+                    Ok(info) => {
+                        if info.is_newer {
+                            self.update_status = format!("Update available: {}", info.version);
+                        } else {
+                            self.update_status = "You are on the latest version.".into();
+                        }
+                        self.update_info = Some(info);
+                    }
+                    Err(e) => self.update_status = format!("Update check unavailable: {e}"),
+                }
+            }
+            if !self.update_status.is_empty() {
+                ui.label(&self.update_status);
+            }
+        });
+    }
+}
+
+impl eframe::App for HaemoApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_live_data();
+        self.update_preview_frame(ctx);
+
+        if self.is_screensaver {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                || (self.start_time.elapsed() > Duration::from_millis(700)
+                    && ctx.input(|i| i.pointer.any_click()))
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .show(ctx, |ui| {
+                    if let Some(tex) = &self.preview_tex {
+                        let rect = ui.max_rect();
+                        ui.painter().image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                });
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(185.0)
+            .show(ctx, |ui| self.render_sidebar(ui));
+
+        if let Some((msg, when)) = &self.status_toast {
+            if when.elapsed() > Duration::from_secs(3) {
+                self.status_toast = None;
+            } else {
+                egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
+                    ui.label(msg);
+                });
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            NavTab::Library => self.render_library_tab(ui, ctx),
+            NavTab::Editor => self.render_editor_tab(ui),
+            NavTab::Schedule => self.render_schedule_tab(ui),
+            NavTab::Community => self.render_community_tab(ui),
+            NavTab::Settings => self.render_settings_tab(ui),
+        });
+
+        let wait_ms = if self.settings.paused {
+            250
+        } else {
+            (1000 / self.settings.target_fps().max(1)).max(16) as u64
+        };
+        ctx.request_repaint_after(Duration::from_millis(wait_ms));
+    }
+}
