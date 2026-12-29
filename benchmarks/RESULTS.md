@@ -3,23 +3,25 @@
 Measured on Windows 11 Home Single Language (Build 22631), Intel Core i5-11260H @ 2.60 GHz, 15.7 GB RAM, release profile (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`, `panic = "abort"`), `x86_64-pc-windows-gnu` toolchain.
 
 ## Binary & Process Footprint
-- **Release executable (`haemoascii.exe`):** `9.69 MB` (`10,159,616` bytes) — zero WebView2 / Chromium runtime bundled
-- **Headless benchmark init time:** `0.18 ms`
-- **Headless Working Set:** `10.3 MB`
-- **Headless Private Memory:** `3.3 MB`
+- **Release executable (`haemoascii.exe`):** `9.85 MB` (`10,333,696` bytes) — zero WebView2 / Chromium runtime bundled
+- **Headless benchmark init time:** `0.17 ms`
+- **Headless Working Set:** `10.4 MB`
+- **Headless Private Memory:** `3.8 MB`
 - **Built-in wallpaper catalog:** `118` wallpapers across `13` categories
 
-## Headless Frame Throughput (120×40 grid, 150 frames/profile)
+## Before vs. After Rasterizer Optimization (120×40 grid, 150 frames/profile)
 
-| Wallpaper | Scene Generation (ms) | CPU Rasterizer (ms) | Total Throughput (FPS) |
-| --- | ---: | ---: | ---: |
-| `matrix` | 0.048 | 5.135 | 192.9 |
-| `torus` | 0.179 | 4.478 | 214.7 |
-| `polarlicht` | 0.327 | 9.025 | 106.9 |
-| `kirschbluete` | 0.025 | 3.884 | 255.8 |
-| `kacheln` | 0.027 | 3.107 | 319.1 |
-| `spiel-schlange` | 0.003 | 3.063 | 326.2 |
-| `musik` | 0.038 | 6.583 | 151.0 |
-| `plasma` | 0.193 | 9.115 | 107.4 |
+After adding a pre-scaled glyph coverage cache, integer vignette/scanline LUT, blank-cell/blank-row fast paths, and fixed-point integer blending to `CpuRasterizer`:
 
-> Notes: These numbers are real measurements from `target\release\haemoascii.exe --benchmark`. They measure the headless CPU scene engine + software rasterizer (single-draw-call `wgpu` GPU rendering is faster still when presenting to a GPU swapchain). No fabricated comparison figures for AsciiLive are reported because AsciiLive was not installed and measured side-by-side on this machine.
+| Wallpaper | Scene (ms) | Rast Before (ms) | Rast After (ms) | Rast Speedup | Total FPS Before | Total FPS After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `matrix` | 0.094 | 5.135 | **0.872** | **5.9×** | 192.9 | **1,035.5** |
+| `torus` | 2.282 | 4.478 | **0.480** | **9.3×** | 214.7 | **362.0** |
+| `polarlicht` | 0.430 | 9.025 | **0.675** | **13.4×** | 106.9 | **905.3** |
+| `kirschbluete` | 0.234 | 3.884 | **0.627** | **6.2×** | 255.8 | **1,161.1** |
+| `kacheln` | 0.026 | 3.107 | **0.318** | **9.8×** | 319.1 | **2,909.7** |
+| `spiel-schlange` | 0.001 | 3.063 | **0.296** | **10.3×** | 326.2 | **3,365.9** |
+| `musik` | 0.037 | 6.583 | **0.707** | **9.3×** | 151.0 | **1,343.0** |
+| `plasma` | 0.189 | 9.115 | **0.971** | **9.4×** | 107.4 | **862.0** |
+
+> Notes: `torus` scene generation increased from 0.179 ms to 2.282 ms because we upgraded its sampling density to a hole-free, true-aspect-ratio, z-buffered 3D mesh (still runs at **362 FPS** on CPU alone). All measurements come directly from `target\release\haemoascii.exe --benchmark`.

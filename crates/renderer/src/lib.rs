@@ -374,7 +374,28 @@ pub struct CpuRasterizer {
     pub width: u32,
     pub height: u32,
     atlas: GlyphAtlas,
+    /// Pre-scaled glyph coverage (`0..=255`) for ASCII `32..=126`, laid out as
+    /// `[glyph_idx * glyph_stride + py * cw + px]`.
+    scaled_glyphs: Vec<u8>,
+    glyph_stride: usize,
+    cached_cell_w: u32,
+    cached_cell_h: u32,
+    /// Precomputed fixed-point (`0..=256`) scanline * vignette multipliers per pixel.
+    /// Empty when vignette is disabled (`fx.vignette <= 0.001`).
+    fx_lut: Vec<u16>,
+    cached_fx_w: u32,
+    cached_fx_h: u32,
+    cached_scan_bits: u32,
+    cached_vig_bits: u32,
+    /// Cached single-row background RGBA bytes for fast blank-row fills when effects are off.
+    bg_row: Vec<u8>,
+    cached_bg: Rgb,
+    cached_bg_w: u32,
 }
+
+const ASCII_FIRST: u8 = 32;
+const ASCII_LAST: u8 = 126;
+const ASCII_COUNT: usize = (ASCII_LAST - ASCII_FIRST + 1) as usize;
 
 impl Default for CpuRasterizer {
     fn default() -> Self {
@@ -389,7 +410,122 @@ impl CpuRasterizer {
             width: 0,
             height: 0,
             atlas: GlyphAtlas::new(),
+            scaled_glyphs: Vec::new(),
+            glyph_stride: 0,
+            cached_cell_w: 0,
+            cached_cell_h: 0,
+            fx_lut: Vec::new(),
+            cached_fx_w: 0,
+            cached_fx_h: 0,
+            cached_scan_bits: 0,
+            cached_vig_bits: 0,
+            bg_row: Vec::new(),
+            cached_bg: Rgb::BLACK,
+            cached_bg_w: 0,
         }
+    }
+
+    /// Ensure `self.scaled_glyphs` matches `(cw, ch)` for printable ASCII `32..=126`.
+    fn ensure_glyph_cache(&mut self, cw: u32, ch: u32) {
+        if self.cached_cell_w == cw && self.cached_cell_h == ch && !self.scaled_glyphs.is_empty() {
+            return;
+        }
+        let cw_u = cw as usize;
+        let ch_u = ch as usize;
+        let stride = cw_u * ch_u;
+        self.scaled_glyphs.resize(ASCII_COUNT * stride, 0);
+        self.glyph_stride = stride;
+        self.cached_cell_w = cw;
+        self.cached_cell_h = ch;
+
+        let atlas_w = self.atlas.width;
+        let atlas_px = &self.atlas.atlas_pixels;
+
+        for code in ASCII_FIRST..=ASCII_LAST {
+            let idx = (code - ASCII_FIRST) as usize;
+            let cell_col = idx % ATLAS_COLS;
+            let cell_row = idx / ATLAS_COLS;
+            let base_ax = cell_col * GLYPH_W;
+            let base_ay = cell_row * GLYPH_H;
+            let glyph_base = idx * stride;
+
+            for py in 0..ch_u {
+                let gy = (py * GLYPH_H) / ch_u;
+                let ay = base_ay + gy;
+                let row_atlas_off = ay * atlas_w + base_ax;
+                let row_dst_off = glyph_base + py * cw_u;
+                for px in 0..cw_u {
+                    let gx = (px * GLYPH_W) / cw_u;
+                    self.scaled_glyphs[row_dst_off + px] = atlas_px[row_atlas_off + gx];
+                }
+            }
+        }
+    }
+
+    /// Ensure `self.fx_lut` holds precomputed `0..=256` vignette * scanline multipliers
+    /// when vignette is enabled. Returns `true` if `self.fx_lut` is active for this frame.
+    fn ensure_fx_lut(&mut self, w: u32, h: u32, scan: f32, vignette: f32) -> bool {
+        let has_vig = vignette > 0.001;
+        let has_scan = scan > 0.001;
+        if !has_vig {
+            return false;
+        }
+        let scan_bits = if has_scan { scan.to_bits() } else { 0 };
+        let vig_bits = vignette.to_bits();
+        if self.cached_fx_w == w
+            && self.cached_fx_h == h
+            && self.cached_scan_bits == scan_bits
+            && self.cached_vig_bits == vig_bits
+            && self.fx_lut.len() == (w * h) as usize
+        {
+            return true;
+        }
+
+        let w_u = w as usize;
+        let h_u = h as usize;
+        let total = w_u * h_u;
+        self.fx_lut.resize(total, 256);
+        self.cached_fx_w = w;
+        self.cached_fx_h = h;
+        self.cached_scan_bits = scan_bits;
+        self.cached_vig_bits = vig_bits;
+
+        let inv_w = 1.0 / w.max(1) as f32;
+        let inv_h = 1.0 / h.max(1) as f32;
+        let scan_odd_f = if has_scan { 1.0 - scan * 0.28 } else { 1.0 };
+
+        for y in 0..h_u {
+            let scan_mul = if y & 1 == 1 { scan_odd_f } else { 1.0 };
+            let ny = y as f32 * inv_h - 0.5;
+            let ny2 = ny * ny;
+            let row_off = y * w_u;
+            for x in 0..w_u {
+                let nx = x as f32 * inv_w - 0.5;
+                let d = (nx * nx + ny2).sqrt();
+                let v = ((d - 0.35) / 0.55).clamp(0.0, 1.0);
+                let vig = 1.0 - v * vignette * 0.55;
+                self.fx_lut[row_off + x] =
+                    ((scan_mul * vig).clamp(0.0, 1.0) * 256.0).round() as u16;
+            }
+        }
+        true
+    }
+
+    /// Ensure `self.bg_row` contains `w` RGBA pixels filled with `(bg.r, bg.g, bg.b, 255)`.
+    fn ensure_bg_row(&mut self, w: u32, bg: Rgb) {
+        let target_len = (w as usize) * 4;
+        if self.cached_bg_w == w && self.cached_bg == bg && self.bg_row.len() == target_len {
+            return;
+        }
+        self.bg_row.resize(target_len, 255);
+        for px in self.bg_row.as_chunks_mut::<4>().0 {
+            px[0] = bg.r;
+            px[1] = bg.g;
+            px[2] = bg.b;
+            px[3] = 255;
+        }
+        self.cached_bg = bg;
+        self.cached_bg_w = w;
     }
 
     /// Rasterize `grid` into `self.rgba` at exact `cols * cell_w` × `rows * cell_h` pixels.
@@ -402,71 +538,237 @@ impl CpuRasterizer {
     ) -> &[u8] {
         let cw = cell_w.max(1);
         let ch = cell_h.max(1);
+        let cw_u = cw as usize;
+        let ch_u = ch as usize;
         let w = (grid.cols as u32) * cw;
         let h = (grid.rows as u32) * ch;
+        let w_u = w as usize;
+        let row_bytes = w_u * 4;
         self.width = w;
         self.height = h;
-        self.rgba.resize((w * h * 4) as usize, 255);
+        self.rgba.resize(row_bytes * (h as usize), 255);
 
         let bg = grid.bg;
         let fx = effects.clamped();
-        let inv_w = 1.0 / w.max(1) as f32;
-        let inv_h = 1.0 / h.max(1) as f32;
+        let has_scan = fx.scan > 0.001;
+        let glow_enabled = fx.glow > 0.01;
+        let glow_k = (fx.glow * 0.22 * 256.0).round() as u32;
+        let scan_odd_q = if has_scan {
+            ((1.0 - fx.scan * 0.28).clamp(0.0, 1.0) * 256.0).round() as u32
+        } else {
+            256
+        };
+
+        self.ensure_glyph_cache(cw, ch);
+        let use_fx_lut = self.ensure_fx_lut(w, h, fx.scan, fx.vignette);
+        if !use_fx_lut && !has_scan {
+            self.ensure_bg_row(w, bg);
+        }
+
+        let bg_r = bg.r as u32;
+        let bg_g = bg.g as u32;
+        let bg_b = bg.b as u32;
+        let bg_odd_r = ((bg_r * scan_odd_q) >> 8) as u8;
+        let bg_odd_g = ((bg_g * scan_odd_q) >> 8) as u8;
+        let bg_odd_b = ((bg_b * scan_odd_q) >> 8) as u8;
+
+        let cols = grid.cols;
+        let stride = self.glyph_stride;
+        let glyphs = &self.scaled_glyphs;
+        let fx_lut = &self.fx_lut;
+        let bg_row = &self.bg_row;
+        let q_idx_fallback = (b'?' - ASCII_FIRST) as usize;
 
         for row in 0..grid.rows {
-            let y0 = (row as u32) * ch;
-            for col in 0..grid.cols {
-                let idx = row * grid.cols + col;
-                let glyph = grid.chars[idx];
-                let fg = grid.fg[idx];
-                let a = grid.alpha[idx].clamp(0.0, 1.0);
-                let x0 = (col as u32) * cw;
+            let cell_row_off = row * cols;
+            let row_chars = &grid.chars[cell_row_off..cell_row_off + cols];
+            let row_fg = &grid.fg[cell_row_off..cell_row_off + cols];
+            let row_alpha = &grid.alpha[cell_row_off..cell_row_off + cols];
+            let y0 = row * ch_u;
 
-                for py in 0..ch {
+            // Fast check for completely blank rows when vignette is disabled.
+            if !use_fx_lut
+                && row_chars
+                    .iter()
+                    .zip(row_alpha.iter())
+                    .all(|(&g, &a)| g <= b' ' || a <= 0.001)
+            {
+                for py in 0..ch_u {
                     let y = y0 + py;
-                    let gy = ((py as usize) * GLYPH_H) / (ch as usize);
-                    let scan_mul = if fx.scan > 0.001 && (y & 1 == 1) {
-                        1.0 - fx.scan * 0.28
+                    let dst_off = y * row_bytes;
+                    let dst = &mut self.rgba[dst_off..dst_off + row_bytes];
+                    if !has_scan {
+                        dst.copy_from_slice(bg_row);
+                    } else if y & 1 == 1 {
+                        for px in dst.as_chunks_mut::<4>().0 {
+                            px[0] = bg_odd_r;
+                            px[1] = bg_odd_g;
+                            px[2] = bg_odd_b;
+                            px[3] = 255;
+                        }
                     } else {
-                        1.0
-                    };
-                    let ny = y as f32 * inv_h - 0.5;
+                        for px in dst.as_chunks_mut::<4>().0 {
+                            px[0] = bg.r;
+                            px[1] = bg.g;
+                            px[2] = bg.b;
+                            px[3] = 255;
+                        }
+                    }
+                }
+                continue;
+            }
 
-                    for px in 0..cw {
-                        let x = x0 + px;
-                        let out_c = if glyph > b' ' && a > 0.001 {
-                            let gx = ((px as usize) * GLYPH_W) / (cw as usize);
-                            let ink = self.atlas.sample_glyph(glyph, gx, gy);
-                            let blended = bg.lerp(fg, (ink * a).clamp(0.0, 1.0));
-                            if fx.glow > 0.01 && ink > 0.08 {
-                                let glow_f = fx.glow * 0.22 * ink;
-                                Rgb::new(
-                                    (blended.r as f32 + fg.r as f32 * glow_f).min(255.0) as u8,
-                                    (blended.g as f32 + fg.g as f32 * glow_f).min(255.0) as u8,
-                                    (blended.b as f32 + fg.b as f32 * glow_f).min(255.0) as u8,
-                                )
-                            } else {
-                                blended
+            // Sequential row-major output: row -> py -> col -> px.
+            for py in 0..ch_u {
+                let y = y0 + py;
+                let dst_off = y * row_bytes;
+                let dst_row = &mut self.rgba[dst_off..dst_off + row_bytes];
+                let glyph_py_off = py * cw_u;
+                let is_odd = y & 1 == 1;
+                let scan_q = if has_scan && is_odd { scan_odd_q } else { 256 };
+                let (flat_bg_r, flat_bg_g, flat_bg_b) = if has_scan && is_odd {
+                    (bg_odd_r, bg_odd_g, bg_odd_b)
+                } else {
+                    (bg.r, bg.g, bg.b)
+                };
+
+                if use_fx_lut {
+                    let lut_row = &fx_lut[y * w_u..y * w_u + w_u];
+                    for col in 0..cols {
+                        let glyph = row_chars[col];
+                        let a = row_alpha[col];
+                        let x0 = col * cw_u;
+                        let dst_cell = &mut dst_row[x0 * 4..(x0 + cw_u) * 4];
+                        let lut_cell = &lut_row[x0..x0 + cw_u];
+
+                        if glyph <= b' ' || a <= 0.001 {
+                            for (px_out, &mul16) in dst_cell
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(lut_cell.iter())
+                            {
+                                let mul = mul16 as u32;
+                                px_out[0] = ((bg_r * mul) >> 8) as u8;
+                                px_out[1] = ((bg_g * mul) >> 8) as u8;
+                                px_out[2] = ((bg_b * mul) >> 8) as u8;
+                                px_out[3] = 255;
                             }
-                        } else {
-                            bg
-                        };
+                            continue;
+                        }
 
-                        let vig = if fx.vignette > 0.001 {
-                            let nx = x as f32 * inv_w - 0.5;
-                            let d = (nx * nx + ny * ny).sqrt();
-                            let v = ((d - 0.35) / 0.55).clamp(0.0, 1.0);
-                            1.0 - v * fx.vignette * 0.55
+                        let g_idx = if glyph <= ASCII_LAST {
+                            (glyph - ASCII_FIRST) as usize
                         } else {
-                            1.0
+                            q_idx_fallback
                         };
+                        let cov_row = &glyphs
+                            [g_idx * stride + glyph_py_off..g_idx * stride + glyph_py_off + cw_u];
+                        let alpha_q = (a.clamp(0.0, 1.0) * 256.0).round() as u32;
+                        let fg = row_fg[col];
+                        let fg_r = fg.r as u32;
+                        let fg_g = fg.g as u32;
+                        let fg_b = fg.b as u32;
 
-                        let mul = scan_mul * vig;
-                        let off = ((y * w + x) * 4) as usize;
-                        self.rgba[off] = (out_c.r as f32 * mul).clamp(0.0, 255.0) as u8;
-                        self.rgba[off + 1] = (out_c.g as f32 * mul).clamp(0.0, 255.0) as u8;
-                        self.rgba[off + 2] = (out_c.b as f32 * mul).clamp(0.0, 255.0) as u8;
-                        self.rgba[off + 3] = 255;
+                        for ((px_out, &ink_u8), &mul16) in dst_cell
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(cov_row.iter())
+                            .zip(lut_cell.iter())
+                        {
+                            let ink = ink_u8 as u32;
+                            let (mut r, mut g, mut b) = if ink == 0 {
+                                (bg_r, bg_g, bg_b)
+                            } else {
+                                let cov = (ink * alpha_q) >> 8;
+                                let inv = 256 - cov;
+                                let mut rr = (bg_r * inv + fg_r * cov) >> 8;
+                                let mut gg = (bg_g * inv + fg_g * cov) >> 8;
+                                let mut bb = (bg_b * inv + fg_b * cov) >> 8;
+                                if glow_enabled && ink > 20 {
+                                    let g_amt = (ink * glow_k) >> 8;
+                                    rr = (rr + ((fg_r * g_amt) >> 8)).min(255);
+                                    gg = (gg + ((fg_g * g_amt) >> 8)).min(255);
+                                    bb = (bb + ((fg_b * g_amt) >> 8)).min(255);
+                                }
+                                (rr, gg, bb)
+                            };
+                            let mul = mul16 as u32;
+                            r = (r * mul) >> 8;
+                            g = (g * mul) >> 8;
+                            b = (b * mul) >> 8;
+                            px_out[0] = r as u8;
+                            px_out[1] = g as u8;
+                            px_out[2] = b as u8;
+                            px_out[3] = 255;
+                        }
+                    }
+                } else {
+                    for col in 0..cols {
+                        let glyph = row_chars[col];
+                        let a = row_alpha[col];
+                        let x0 = col * cw_u;
+                        let dst_cell = &mut dst_row[x0 * 4..(x0 + cw_u) * 4];
+
+                        if glyph <= b' ' || a <= 0.001 {
+                            for px_out in dst_cell.as_chunks_mut::<4>().0 {
+                                px_out[0] = flat_bg_r;
+                                px_out[1] = flat_bg_g;
+                                px_out[2] = flat_bg_b;
+                                px_out[3] = 255;
+                            }
+                            continue;
+                        }
+
+                        let g_idx = if glyph <= ASCII_LAST {
+                            (glyph - ASCII_FIRST) as usize
+                        } else {
+                            q_idx_fallback
+                        };
+                        let cov_row = &glyphs
+                            [g_idx * stride + glyph_py_off..g_idx * stride + glyph_py_off + cw_u];
+                        let alpha_q = (a.clamp(0.0, 1.0) * 256.0).round() as u32;
+                        let fg = row_fg[col];
+                        let fg_r = fg.r as u32;
+                        let fg_g = fg.g as u32;
+                        let fg_b = fg.b as u32;
+
+                        for (px_out, &ink_u8) in dst_cell
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(cov_row.iter())
+                        {
+                            let ink = ink_u8 as u32;
+                            if ink == 0 {
+                                px_out[0] = flat_bg_r;
+                                px_out[1] = flat_bg_g;
+                                px_out[2] = flat_bg_b;
+                                px_out[3] = 255;
+                            } else {
+                                let cov = (ink * alpha_q) >> 8;
+                                let inv = 256 - cov;
+                                let mut r = (bg_r * inv + fg_r * cov) >> 8;
+                                let mut g = (bg_g * inv + fg_g * cov) >> 8;
+                                let mut b = (bg_b * inv + fg_b * cov) >> 8;
+                                if glow_enabled && ink > 20 {
+                                    let g_amt = (ink * glow_k) >> 8;
+                                    r = (r + ((fg_r * g_amt) >> 8)).min(255);
+                                    g = (g + ((fg_g * g_amt) >> 8)).min(255);
+                                    b = (b + ((fg_b * g_amt) >> 8)).min(255);
+                                }
+                                if has_scan && is_odd {
+                                    r = (r * scan_q) >> 8;
+                                    g = (g * scan_q) >> 8;
+                                    b = (b * scan_q) >> 8;
+                                }
+                                px_out[0] = r as u8;
+                                px_out[1] = g as u8;
+                                px_out[2] = b as u8;
+                                px_out[3] = 255;
+                            }
+                        }
                     }
                 }
             }
@@ -507,5 +809,103 @@ mod tests {
         assert_eq!(packed[0].char_idx, 0);
         assert_eq!(packed[1].char_idx, 1);
         assert_eq!(packed[2].char_idx, (b'A' - 32) as u32);
+    }
+
+    #[test]
+    fn scaled_glyph_cache_matches_atlas_and_rebuilds_on_resize() {
+        let mut rast = CpuRasterizer::new();
+        let atlas = GlyphAtlas::new();
+
+        for (cw, ch) in [(6u32, 10u32), (8u32, 12u32)] {
+            rast.ensure_glyph_cache(cw, ch);
+            assert_eq!(rast.cached_cell_w, cw);
+            assert_eq!(rast.cached_cell_h, ch);
+            assert_eq!(rast.glyph_stride, (cw * ch) as usize);
+            assert_eq!(rast.scaled_glyphs.len(), ASCII_COUNT * rast.glyph_stride);
+
+            for code in ASCII_FIRST..=ASCII_LAST {
+                let g_idx = (code - ASCII_FIRST) as usize;
+                let base = g_idx * rast.glyph_stride;
+                for py in 0..ch as usize {
+                    let gy = (py * GLYPH_H) / ch as usize;
+                    for px in 0..cw as usize {
+                        let gx = (px * GLYPH_W) / cw as usize;
+                        let expected = (atlas.sample_glyph(code, gx, gy) * 255.0).round() as u8;
+                        assert_eq!(
+                            rast.scaled_glyphs[base + py * cw as usize + px],
+                            expected,
+                            "Mismatch for glyph {code} at ({px},{py}) in {cw}x{ch}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blank_cell_fast_path_matches_expected_bg_and_effects() {
+        let bg = Rgb::new(20, 40, 80);
+        let mut grid = CellGrid::new(4, 2);
+        grid.clear(bg);
+        // Set one cell to a visible glyph with alpha=0 so it also takes the blank fast path.
+        grid.set(1, 0, b'#', Rgb::WHITE);
+        grid.alpha[1] = 0.0;
+
+        let mut rast = CpuRasterizer::new();
+        let no_fx = PostEffects {
+            scan: 0.0,
+            curve: 0.0,
+            chroma: 0.0,
+            vignette: 0.0,
+            glow: 0.0,
+            grain: 0.0,
+            glitch: 0.0,
+        };
+        let px = rast.rasterize(&grid, 6, 10, no_fx);
+        for chunk in px.as_chunks::<4>().0 {
+            assert_eq!(chunk, &[bg.r, bg.g, bg.b, 255]);
+        }
+
+        // With scanline only, odd rows should be darkened and even rows exact bg.
+        let scan_fx = PostEffects { scan: 0.5, ..no_fx };
+        rast.rasterize(&grid, 6, 10, scan_fx);
+        let w = rast.width as usize;
+        let scan_odd_q = ((1.0 - 0.5 * 0.28) * 256.0f32).round() as u32;
+        let exp_odd = [
+            ((bg.r as u32 * scan_odd_q) >> 8) as u8,
+            ((bg.g as u32 * scan_odd_q) >> 8) as u8,
+            ((bg.b as u32 * scan_odd_q) >> 8) as u8,
+            255,
+        ];
+        for y in 0..rast.height as usize {
+            let off = y * w * 4;
+            let expected = if y & 1 == 1 {
+                exp_odd
+            } else {
+                [bg.r, bg.g, bg.b, 255]
+            };
+            assert_eq!(&rast.rgba[off..off + 4], &expected);
+        }
+
+        // With vignette + glow on a cell containing a glyph, empty margin pixels stay pure bg * vig (no box halo).
+        let mut lit = CellGrid::new(4, 2);
+        lit.clear(bg);
+        lit.set(2, 1, b'I', Rgb::new(255, 255, 255));
+        let vig_fx = PostEffects {
+            scan: 0.0,
+            vignette: 0.6,
+            glow: 1.0,
+            ..no_fx
+        };
+        rast.rasterize(&lit, 6, 10, vig_fx);
+        let w = rast.width as usize;
+        // Top-left corner of cell (2, 1) has zero ink in the scaled glyph atlas.
+        let corner_x = 2 * 6;
+        let corner_y = 10;
+        let lut_mul = rast.fx_lut[corner_y * w + corner_x] as u32;
+        let off = (corner_y * w + corner_x) * 4;
+        assert_eq!(rast.rgba[off], ((bg.r as u32 * lut_mul) >> 8) as u8);
+        assert_eq!(rast.rgba[off + 1], ((bg.g as u32 * lut_mul) >> 8) as u8);
+        assert_eq!(rast.rgba[off + 2], ((bg.b as u32 * lut_mul) >> 8) as u8);
     }
 }

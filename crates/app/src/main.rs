@@ -474,6 +474,12 @@ struct HaemoApp {
     rast: CpuRasterizer,
     preview_tex: Option<egui::TextureHandle>,
     thumb_cache: HashMap<String, egui::TextureHandle>,
+    thumb_rast: CpuRasterizer,
+    thumb_grid: CellGrid,
+    thumb_engine: SceneEngine,
+    thumb_budget_remaining: usize,
+    hovered_card: Option<String>,
+    hover_anim_time: f32,
     pet: PetOverlay,
     pomodoro: PomodoroState,
     sys_stats: SystemStats,
@@ -520,6 +526,12 @@ impl HaemoApp {
             rast: CpuRasterizer::new(),
             preview_tex: None,
             thumb_cache: HashMap::new(),
+            thumb_rast: CpuRasterizer::new(),
+            thumb_grid: CellGrid::new(56, 20),
+            thumb_engine: SceneEngine::new("matrix"),
+            thumb_budget_remaining: 6,
+            hovered_card: None,
+            hover_anim_time: 1.6,
             pet,
             pomodoro: PomodoroState::default(),
             sys_stats: SystemStats::new(),
@@ -654,7 +666,9 @@ impl HaemoApp {
                 elapsed_sec: self.pomodoro.elapsed_sec,
             };
             self.last_stats_poll = Instant::now();
-            self.sync_desktop_if_running();
+            if self.settings.wallpaper == "kacheln" || self.settings.wallpaper == "musik" {
+                self.sync_desktop_if_running();
+            }
         }
 
         if self.settings.playlist.enabled && !self.settings.day_night.enabled {
@@ -676,9 +690,9 @@ impl HaemoApp {
         let t0 = Instant::now();
 
         self.engine.time += dt;
-        let cols = (96.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
-        let rows = (36.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
-        self.grid.resize(cols.clamp(48, 160), rows.clamp(20, 64));
+        let cols = (112.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
+        let rows = (38.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
+        self.grid.resize(cols.clamp(56, 176), rows.clamp(22, 68));
 
         if let Some(photo) = &self.photo_wallpaper {
             photo.render_into(
@@ -727,26 +741,48 @@ impl HaemoApp {
         self.last_fps_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
-    fn get_or_render_thumb(&mut self, ctx: &egui::Context, id: &str) -> egui::TextureHandle {
-        if let Some(tex) = self.thumb_cache.get(id) {
-            return tex.clone();
+    fn get_or_render_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        animate_hover: bool,
+    ) -> Option<egui::TextureHandle> {
+        if !animate_hover {
+            if let Some(tex) = self.thumb_cache.get(id) {
+                return Some(tex.clone());
+            }
+            if self.thumb_budget_remaining == 0 {
+                return None;
+            }
+            self.thumb_budget_remaining -= 1;
         }
-        if self.thumb_cache.len() >= 128 {
+        if self.thumb_cache.len() >= 128 && !self.thumb_cache.contains_key(id) {
             self.thumb_cache.clear();
         }
-        let mut temp_engine = SceneEngine::new(id);
-        temp_engine.time = 1.6;
-        let mut temp_grid = CellGrid::new(40, 14);
-        temp_engine.render(&mut temp_grid, &self.live, &MouseState::default());
-        let mut temp_rast = CpuRasterizer::new();
-        temp_rast.rasterize(&temp_grid, 4, 7, PostEffects::default());
+        self.thumb_engine.set_wallpaper(id);
+        self.thumb_engine.time = if animate_hover {
+            self.hover_anim_time
+        } else {
+            1.8
+        };
+        self.thumb_engine
+            .render(&mut self.thumb_grid, &self.live, &MouseState::default());
+        self.thumb_rast
+            .rasterize(&self.thumb_grid, 4, 7, PostEffects::default());
         let img = egui::ColorImage::from_rgba_unmultiplied(
-            [temp_rast.width as usize, temp_rast.height as usize],
-            &temp_rast.rgba,
+            [
+                self.thumb_rast.width as usize,
+                self.thumb_rast.height as usize,
+            ],
+            &self.thumb_rast.rgba,
         );
+        if let Some(existing) = self.thumb_cache.get_mut(id) {
+            existing.set(img, egui::TextureOptions::LINEAR);
+            return Some(existing.clone());
+        }
         let tex = ctx.load_texture(format!("thumb_{id}"), img, egui::TextureOptions::LINEAR);
         self.thumb_cache.insert(id.to_string(), tex.clone());
-        tex
+        Some(tex)
     }
 
     fn export_gif(&mut self) {
@@ -1260,7 +1296,9 @@ impl HaemoApp {
         let cols = ((avail / 220.0).floor() as usize).clamp(2, 5);
         let spacing = 10.0_f32;
         let card_w = ((avail - spacing * (cols as f32)) / cols as f32).max(170.0);
-        let thumb_h = (card_w * 0.54).clamp(86.0, 120.0);
+        let thumb_h = (card_w * 0.56).clamp(92.0, 132.0);
+        let mut next_hovered: Option<String> = None;
+        let mut needs_more_thumbs = false;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1271,13 +1309,20 @@ impl HaemoApp {
                     .show(ui, |ui| {
                         for (i, wp) in filtered.iter().enumerate() {
                             let is_active = self.settings.wallpaper == wp.id;
-                            let thumb = self.get_or_render_thumb(ctx, wp.id);
+                            let is_hovered = self.hovered_card.as_deref() == Some(wp.id)
+                                && !self.settings.paused;
+                            let thumb = self.get_or_render_thumb(ctx, wp.id, is_hovered);
+                            if thumb.is_none() {
+                                needs_more_thumbs = true;
+                            }
                             let border = if is_active {
                                 egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 92, 92))
+                            } else if is_hovered {
+                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(108, 200, 255))
                             } else {
                                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 52, 70))
                             };
-                            egui::Frame::new()
+                            let card_resp = egui::Frame::new()
                                 .fill(egui::Color32::from_rgb(24, 29, 41))
                                 .stroke(border)
                                 .corner_radius(8)
@@ -1286,15 +1331,31 @@ impl HaemoApp {
                                     ui.set_width(card_w - 18.0);
                                     ui.vertical(|ui| {
                                         let img_w = card_w - 18.0;
-                                        let img_resp = ui.add(
-                                            egui::Image::new((
-                                                thumb.id(),
+                                        if let Some(tex) = thumb {
+                                            let img_resp = ui.add(
+                                                egui::Image::new((
+                                                    tex.id(),
+                                                    egui::vec2(img_w, thumb_h),
+                                                ))
+                                                .corner_radius(4)
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if img_resp.clicked() {
+                                                self.select_wallpaper(wp.id, false);
+                                            }
+                                            if img_resp.hovered() {
+                                                next_hovered = Some(wp.id.to_string());
+                                            }
+                                        } else {
+                                            let (rect, _) = ui.allocate_exact_size(
                                                 egui::vec2(img_w, thumb_h),
-                                            ))
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if img_resp.clicked() {
-                                            self.select_wallpaper(wp.id, false);
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                4.0,
+                                                egui::Color32::from_rgb(14, 17, 25),
+                                            );
                                         }
                                         ui.add_space(2.0);
                                         ui.add(
@@ -1313,7 +1374,7 @@ impl HaemoApp {
                                                 |ui| {
                                                     let btn = if is_active {
                                                         egui::Button::new(
-                                                            egui::RichText::new("Desktop")
+                                                            egui::RichText::new("Live")
                                                                 .small()
                                                                 .color(egui::Color32::WHITE),
                                                         )
@@ -1331,12 +1392,19 @@ impl HaemoApp {
                                         });
                                     });
                                 });
+                            if card_resp.response.hovered() {
+                                next_hovered = Some(wp.id.to_string());
+                            }
                             if (i + 1) % cols == 0 {
                                 ui.end_row();
                             }
                         }
                     });
             });
+        self.hovered_card = next_hovered;
+        if needs_more_thumbs {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     fn render_editor_tab(&mut self, ui: &mut egui::Ui) {
@@ -1735,6 +1803,11 @@ impl HaemoApp {
 
 impl eframe::App for HaemoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.thumb_budget_remaining = 6;
+        if !self.settings.paused && self.hovered_card.is_some() {
+            self.hover_anim_time +=
+                ctx.input(|i| i.stable_dt.clamp(0.0, 0.05)) * self.settings.speed;
+        }
         self.poll_live_data();
         self.update_preview_frame(ctx);
 

@@ -6,13 +6,17 @@ A high-performance, native **Rust** remake of [AsciiLive](https://github.com/sam
 
 ## Real Previews
 
-| 3D ASCII Torus | Aurora Borealis (`polarlicht`) |
+| Gargantua Black Hole (`schwarzes-loch`) | Mountain Lake (`bergsee`) |
 | :---: | :---: |
-| ![Torus](docs/preview_torus.png) | ![Polarlicht](docs/preview_polarlicht.png) |
+| ![Black Hole](docs/preview_blackhole.png) | ![Bergsee](docs/preview_bergsee.png) |
 
-| 13-Tile Layout Engine (`kacheln`) | Matrix Rain (`matrix`) |
+| Cherry Blossom (`kirschbluete`) | Synthwave (`synthwave`) |
 | :---: | :---: |
-| ![Kacheln](docs/preview_kacheln.png) | ![Matrix](docs/preview_matrix.png) |
+| ![Kirschbluete](docs/preview_kirschbluete.png) | ![Synthwave](docs/preview_synthwave.png) |
+
+| 3D ASCII Torus | 13-Tile Layout Engine (`kacheln`) |
+| :---: | :---: |
+| ![Torus](docs/preview_torus.png) | ![Kacheln](docs/preview_kacheln.png) |
 
 *(All screenshots above were rendered directly by `haemoascii.exe --render-preview <id> <out.png>`.)*
 
