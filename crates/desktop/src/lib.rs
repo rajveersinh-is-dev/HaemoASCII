@@ -315,8 +315,8 @@ impl VisibilityState {
 /// Re-exports of platform implementations (Win32 on Windows, stubs elsewhere).
 pub use win::{
     enumerate_monitors, refresh_system_wallpaper, set_dwm_dark_titlebar, virtual_screen, Autostart,
-    DesktopEmbedder, HotkeyManager, MouseTracker, PerfMonitor, SingleInstance, SystemStats,
-    VisibilityWatcher,
+    DesktopCanvasWindow, DesktopEmbedder, HotkeyManager, MouseTracker, PerfMonitor, SingleInstance,
+    SystemStats, VisibilityWatcher,
 };
 
 #[allow(dead_code)]

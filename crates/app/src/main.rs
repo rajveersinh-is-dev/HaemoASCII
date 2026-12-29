@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use ascii_engine::{
     find_wallpaper, render_layout, Category, CellGrid, PetOverlay, SceneEngine, TileBox,
     ALL_WALLPAPERS,
@@ -7,19 +9,22 @@ use community::{
     DEFAULT_COMMUNITY_INDEX_URL,
 };
 use desktop::{
-    enumerate_monitors, virtual_screen, Autostart, EmbedMode, PerfMonitor, ScreenSaverArgs,
-    SystemStats,
+    enumerate_monitors, virtual_screen, Autostart, DesktopCanvasWindow, EmbedMode, MouseTracker,
+    PerfMonitor, ScreenSaverArgs, SystemStats, VisibilityWatcher,
 };
 use eframe::egui;
 use haemocore::{
     tr, CharLook, ColorTheme, Lang, LayoutDoc, LayoutEnvelope, LiveData, MouseState, PetKind,
-    PomodoroSnapshot, TileSpec, TileType, UiKey,
+    PomodoroSnapshot, PostEffects, TileSpec, TileType, UiKey,
 };
 use media::{export_gif_clip, PhotoEffects, PhotoWallpaper};
 use renderer::CpuRasterizer;
 use settings::{AppSettings, PomodoroState};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +34,245 @@ enum NavTab {
     Schedule,
     Community,
     Settings,
+}
+
+#[derive(Clone)]
+struct DesktopConfig {
+    wallpaper: String,
+    char_look: CharLook,
+    color_theme: ColorTheme,
+    post_effects: PostEffects,
+    fps: u32,
+    speed: f32,
+    font_size: f32,
+    pet: PetKind,
+    paused: bool,
+    pause_on_fullscreen: bool,
+    pause_when_covered: bool,
+    pause_on_battery: bool,
+    embed_mode: EmbedMode,
+    span: bool,
+    layout: LayoutDoc,
+    live: LiveData,
+}
+
+struct DesktopStatus {
+    running: bool,
+    mode: String,
+    error: Option<String>,
+}
+
+enum DesktopCmd {
+    Update(Box<DesktopConfig>),
+    Stop,
+}
+
+struct DesktopHostHandle {
+    tx: Sender<DesktopCmd>,
+    status: Arc<Mutex<DesktopStatus>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl DesktopHostHandle {
+    fn start(initial: DesktopConfig) -> Self {
+        let (tx, rx) = mpsc::channel::<DesktopCmd>();
+        let status = Arc::new(Mutex::new(DesktopStatus {
+            running: false,
+            mode: "Starting...".into(),
+            error: None,
+        }));
+        let st_clone = Arc::clone(&status);
+
+        let join = thread::spawn(move || {
+            let monitors = enumerate_monitors();
+            let target = if initial.span && monitors.len() > 1 {
+                virtual_screen()
+            } else {
+                monitors
+                    .iter()
+                    .find(|m| m.primary)
+                    .or_else(|| monitors.first())
+                    .map(|m| m.bounds)
+                    .unwrap_or_else(virtual_screen)
+            };
+
+            let mut canvas = match DesktopCanvasWindow::create(target, initial.embed_mode) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Ok(mut s) = st_clone.lock() {
+                        s.running = false;
+                        s.mode = "Error".into();
+                        s.error = Some(err);
+                    }
+                    return;
+                }
+            };
+
+            if let Ok(mut s) = st_clone.lock() {
+                s.running = true;
+                s.mode = format!("{:?}", canvas.mode());
+                s.error = None;
+            }
+
+            let mut cfg = initial;
+            let mut engine = SceneEngine::new(&cfg.wallpaper);
+            engine.layout = cfg.layout.clone();
+            let mut grid = CellGrid::new(140, 48);
+            let mut rast = CpuRasterizer::new();
+            let mut pet = PetOverlay::new(cfg.pet);
+            let mut mouse_tracker = MouseTracker::new();
+            let vis_watcher = VisibilityWatcher::new();
+            let mut last_frame = Instant::now() - Duration::from_secs(1);
+            let mut last_vis = Instant::now() - Duration::from_secs(5);
+            let mut auto_paused = false;
+
+            loop {
+                let mut stop = false;
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        DesktopCmd::Stop => {
+                            stop = true;
+                            break;
+                        }
+                        DesktopCmd::Update(next) => {
+                            if next.wallpaper != cfg.wallpaper {
+                                engine.set_wallpaper(&next.wallpaper);
+                            }
+                            engine.layout = next.layout.clone();
+                            pet.kind = next.pet;
+                            cfg = *next;
+                        }
+                    }
+                }
+                if stop || !canvas.is_alive() {
+                    break;
+                }
+
+                canvas.pump_messages();
+
+                if last_vis.elapsed() >= Duration::from_secs(1) {
+                    let vis = vis_watcher.check(target, canvas.hwnd());
+                    auto_paused = vis.should_pause(
+                        cfg.pause_on_fullscreen,
+                        cfg.pause_when_covered,
+                        cfg.pause_on_battery,
+                    );
+                    last_vis = Instant::now();
+                }
+
+                let target_fps = cfg.fps.clamp(1, 60) as f32;
+                let frame_dur = Duration::from_secs_f32(1.0 / target_fps);
+                let elapsed = last_frame.elapsed();
+
+                if !cfg.paused && !auto_paused && elapsed >= frame_dur {
+                    let dt = elapsed.as_secs_f32().clamp(0.0, 0.1) * cfg.speed;
+                    last_frame = Instant::now();
+                    engine.time += dt;
+
+                    let cols = (140.0 * (14.0 / cfg.font_size.clamp(8.0, 32.0))).round() as usize;
+                    let rows = (48.0 * (14.0 / cfg.font_size.clamp(8.0, 32.0))).round() as usize;
+                    grid.resize(cols.clamp(64, 200), rows.clamp(24, 80));
+
+                    let mouse = mouse_tracker.poll(target, canvas.hwnd(), dt);
+                    if cfg.wallpaper == "kacheln" {
+                        render_layout(&mut grid, &engine.layout, engine.time, &cfg.live, &mouse);
+                    } else {
+                        engine.render(&mut grid, &cfg.live, &mouse);
+                    }
+
+                    if cfg.pet != PetKind::None {
+                        pet.update(dt, &mouse, false);
+                        pet.render(&mut grid, engine.time);
+                    }
+
+                    grid.apply_look_and_theme(cfg.char_look, &cfg.color_theme);
+                    rast.rasterize(&grid, 8, 14, cfg.post_effects);
+                    canvas.present_rgba(&rast.rgba, rast.width, rast.height);
+                } else {
+                    thread::sleep(Duration::from_millis(16));
+                }
+            }
+
+            drop(canvas);
+            if let Ok(mut s) = st_clone.lock() {
+                s.running = false;
+                s.mode = "Stopped".into();
+            }
+        });
+
+        Self {
+            tx,
+            status,
+            join: Some(join),
+        }
+    }
+
+    fn update(&self, cfg: DesktopConfig) {
+        let _ = self.tx.send(DesktopCmd::Update(Box::new(cfg)));
+    }
+
+    fn status(&self) -> (bool, String, Option<String>) {
+        self.status
+            .lock()
+            .map(|s| (s.running, s.mode.clone(), s.error.clone()))
+            .unwrap_or((false, "Unknown".into(), None))
+    }
+
+    fn stop(&mut self) {
+        let _ = self.tx.send(DesktopCmd::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for DesktopHostHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn apply_modern_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    let bg_base = egui::Color32::from_rgb(13, 16, 23);
+    let bg_panel = egui::Color32::from_rgb(18, 22, 31);
+    let bg_card = egui::Color32::from_rgb(24, 29, 41);
+    let bg_hover = egui::Color32::from_rgb(35, 42, 58);
+    let accent = egui::Color32::from_rgb(255, 92, 92);
+
+    visuals.window_fill = bg_base;
+    visuals.panel_fill = bg_base;
+    visuals.extreme_bg_color = egui::Color32::from_rgb(10, 12, 18);
+    visuals.faint_bg_color = bg_panel;
+
+    visuals.widgets.noninteractive.bg_fill = bg_panel;
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 45, 62));
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+
+    visuals.widgets.inactive.bg_fill = bg_card;
+    visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 52, 70));
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = bg_hover;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = accent;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+
+    visuals.selection.bg_fill = egui::Color32::from_rgb(198, 62, 62);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(12);
+    ctx.set_style(style);
 }
 
 fn main() -> eframe::Result<()> {
@@ -51,6 +295,7 @@ fn main() -> eframe::Result<()> {
 
     let is_screensaver = args.screensaver;
     let mut app_settings = AppSettings::load();
+    let autostart_desktop = args.wallpaper.is_some();
     if let Some(id) = args.wallpaper {
         if find_wallpaper(&id).is_some() {
             app_settings.wallpaper = id;
@@ -69,8 +314,8 @@ fn main() -> eframe::Result<()> {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("HaemoASCII — Native Rust ASCII Live Wallpaper")
-                .with_inner_size([1280.0, 800.0])
-                .with_min_inner_size([920.0, 600.0]),
+                .with_inner_size([1320.0, 840.0])
+                .with_min_inner_size([980.0, 640.0]),
             ..Default::default()
         }
     };
@@ -78,7 +323,15 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "HaemoASCII",
         native_options,
-        Box::new(move |cc| Ok(Box::new(HaemoApp::new(cc, app_settings, is_screensaver)))),
+        Box::new(move |cc| {
+            apply_modern_theme(&cc.egui_ctx);
+            Ok(Box::new(HaemoApp::new(
+                cc,
+                app_settings,
+                is_screensaver,
+                autostart_desktop,
+            )))
+        }),
     )
 }
 
@@ -101,7 +354,7 @@ fn render_preview_png(wallpaper_id: &str, out_path: &str) -> Result<(), String> 
         engine.render(&mut grid, &live, &mouse);
     }
     let mut rast = CpuRasterizer::new();
-    rast.rasterize(&grid, 8, 14, haemocore::PostEffects::default());
+    rast.rasterize(&grid, 8, 14, PostEffects::default());
     rast.save_png(std::path::Path::new(out_path))?;
     println!("Saved {out_path} ({}x{})", rast.width, rast.height);
     Ok(())
@@ -158,7 +411,7 @@ fn run_benchmark(quick: bool) {
     };
     let layout = LayoutDoc::default_layout();
     let mut engine = SceneEngine::new("matrix");
-    let fx = haemocore::PostEffects {
+    let fx = PostEffects {
         scan: 0.25,
         vignette: 0.3,
         glow: 0.45,
@@ -242,17 +495,22 @@ struct HaemoApp {
     is_screensaver: bool,
     start_time: Instant,
     autostart_enabled: bool,
-    frame_counter: u64,
     last_fps_ms: f32,
+    desktop_host: Option<DesktopHostHandle>,
 }
 
 impl HaemoApp {
-    fn new(_cc: &eframe::CreationContext<'_>, settings: AppSettings, is_screensaver: bool) -> Self {
+    fn new(
+        _cc: &eframe::CreationContext<'_>,
+        settings: AppSettings,
+        is_screensaver: bool,
+        autostart_desktop: bool,
+    ) -> Self {
         let mut engine = SceneEngine::new(&settings.wallpaper);
         engine.layout = settings.layout.clone();
         let pet = PetOverlay::new(settings.pet);
         let autostart_enabled = Autostart::is_enabled();
-        Self {
+        let mut app = Self {
             settings,
             tab: NavTab::Library,
             search: String::new(),
@@ -277,14 +535,71 @@ impl HaemoApp {
             photo_wallpaper: None,
             status_toast: None,
             community_index: None,
-            community_status: "Click Refresh to load the static AsciiLive community index.".into(),
+            community_status:
+                "Click Check Schema to load/validate the static AsciiLive community index.".into(),
             update_info: None,
             update_status: String::new(),
             is_screensaver,
             start_time: Instant::now(),
             autostart_enabled,
-            frame_counter: 0,
             last_fps_ms: 0.0,
+            desktop_host: None,
+        };
+        if autostart_desktop && !is_screensaver {
+            app.apply_to_desktop();
+        }
+        app
+    }
+
+    fn current_desktop_config(&self) -> DesktopConfig {
+        DesktopConfig {
+            wallpaper: self.settings.wallpaper.clone(),
+            char_look: self.settings.char_look,
+            color_theme: self.settings.color_theme.clone(),
+            post_effects: self.settings.post_effects,
+            fps: self.settings.target_fps(),
+            speed: self.settings.speed,
+            font_size: self.settings.font_size,
+            pet: self.settings.pet,
+            paused: self.settings.paused,
+            pause_on_fullscreen: self.settings.pause_on_fullscreen,
+            pause_when_covered: self.settings.pause_when_covered,
+            pause_on_battery: self.settings.pause_on_battery,
+            embed_mode: EmbedMode::from_str_id(&self.settings.embed_mode),
+            span: self.settings.span,
+            layout: self.engine.layout.clone(),
+            live: self.live.clone(),
+        }
+    }
+
+    fn apply_to_desktop(&mut self) {
+        let cfg = self.current_desktop_config();
+        if let Some(host) = &self.desktop_host {
+            let (running, _, _) = host.status();
+            if running {
+                host.update(cfg);
+                self.toast(format!("Updated live desktop: {}", self.settings.wallpaper));
+                return;
+            }
+        }
+        let host = DesktopHostHandle::start(cfg);
+        self.desktop_host = Some(host);
+        self.toast(format!(
+            "Started desktop wallpaper: {}",
+            self.settings.wallpaper
+        ));
+    }
+
+    fn sync_desktop_if_running(&self) {
+        if let Some(host) = &self.desktop_host {
+            host.update(self.current_desktop_config());
+        }
+    }
+
+    fn stop_desktop(&mut self) {
+        if let Some(mut host) = self.desktop_host.take() {
+            host.stop();
+            self.toast("Stopped desktop wallpaper and restored system background");
         }
     }
 
@@ -298,18 +613,23 @@ impl HaemoApp {
 
     fn save_settings(&mut self) {
         self.settings.layout = self.engine.layout.clone();
+        self.sync_desktop_if_running();
         match self.settings.save() {
             Ok(()) => self.toast("Settings saved"),
             Err(e) => self.toast(format!("Save error: {e}")),
         }
     }
 
-    fn select_wallpaper(&mut self, id: &str) {
+    fn select_wallpaper(&mut self, id: &str, also_apply_desktop: bool) {
         self.settings.wallpaper = id.to_string();
         self.engine.set_wallpaper(id);
         self.photo_wallpaper = None;
-        self.preview_tex = None;
         let _ = self.settings.save();
+        if also_apply_desktop {
+            self.apply_to_desktop();
+        } else {
+            self.sync_desktop_if_running();
+        }
     }
 
     fn step_playlist(&mut self, dir: isize) {
@@ -321,7 +641,7 @@ impl HaemoApp {
         let next = (cur + dir).rem_euclid(len as isize) as usize;
         self.settings.playlist.current_index = next;
         let next_id = self.settings.playlist.items[next].clone();
-        self.select_wallpaper(&next_id);
+        self.select_wallpaper(&next_id, true);
         self.last_playlist_step = Instant::now();
     }
 
@@ -334,6 +654,7 @@ impl HaemoApp {
                 elapsed_sec: self.pomodoro.elapsed_sec,
             };
             self.last_stats_poll = Instant::now();
+            self.sync_desktop_if_running();
         }
 
         if self.settings.playlist.enabled && !self.settings.day_night.enabled {
@@ -403,7 +724,6 @@ impl HaemoApp {
                 Some(ctx.load_texture("haemo_preview", img, egui::TextureOptions::LINEAR));
         }
 
-        self.frame_counter += 1;
         self.last_fps_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -411,8 +731,7 @@ impl HaemoApp {
         if let Some(tex) = self.thumb_cache.get(id) {
             return tex.clone();
         }
-        // Bounded thumbnail cache (max 48 entries)
-        if self.thumb_cache.len() >= 48 {
+        if self.thumb_cache.len() >= 128 {
             self.thumb_cache.clear();
         }
         let mut temp_engine = SceneEngine::new(id);
@@ -420,7 +739,7 @@ impl HaemoApp {
         let mut temp_grid = CellGrid::new(40, 14);
         temp_engine.render(&mut temp_grid, &self.live, &MouseState::default());
         let mut temp_rast = CpuRasterizer::new();
-        temp_rast.rasterize(&temp_grid, 4, 7, haemocore::PostEffects::default());
+        temp_rast.rasterize(&temp_grid, 4, 7, PostEffects::default());
         let img = egui::ColorImage::from_rgba_unmultiplied(
             [temp_rast.width as usize, temp_rast.height as usize],
             &temp_rast.rgba,
@@ -479,71 +798,166 @@ impl HaemoApp {
             ui.heading(
                 egui::RichText::new("HAEMO//ASCII")
                     .strong()
+                    .size(20.0)
                     .color(egui::Color32::from_rgb(255, 92, 92)),
             );
             ui.label(egui::RichText::new("v0.1.0 • Pure Rust").weak().small());
+            ui.add_space(6.0);
             ui.separator();
 
             for (tab, label) in [
                 (NavTab::Library, tr(lang, UiKey::Library)),
                 (NavTab::Editor, tr(lang, UiKey::Editor)),
-                (NavTab::Schedule, "Playlist / Day-Night"),
+                (NavTab::Schedule, "Schedule"),
                 (NavTab::Community, tr(lang, UiKey::Community)),
                 (NavTab::Settings, tr(lang, UiKey::Settings)),
             ] {
                 let selected = self.tab == tab;
-                if ui.selectable_label(selected, label).clicked() {
+                let btn = egui::Button::new(egui::RichText::new(label).size(14.0))
+                    .selected(selected)
+                    .min_size(egui::vec2(ui.available_width(), 32.0));
+                if ui.add(btn).clicked() {
                     self.tab = tab;
                 }
             }
 
             ui.separator();
+            let (is_running, mode, err) = self
+                .desktop_host
+                .as_ref()
+                .map(|h| h.status())
+                .unwrap_or((false, "Stopped".into(), None));
+
+            let status_color = if is_running {
+                egui::Color32::from_rgb(55, 225, 115)
+            } else if err.is_some() {
+                egui::Color32::from_rgb(255, 100, 100)
+            } else {
+                egui::Color32::from_gray(160)
+            };
+
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(24, 29, 41))
+                .corner_radius(8)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(if is_running {
+                            "● DESKTOP LIVE"
+                        } else {
+                            "○ DESKTOP OFF"
+                        })
+                        .strong()
+                        .small()
+                        .color(status_color),
+                    );
+                    ui.label(egui::RichText::new(format!("Mode: {mode}")).small().weak());
+                    if let Some(e) = err {
+                        ui.label(
+                            egui::RichText::new(e)
+                                .small()
+                                .color(egui::Color32::from_rgb(255, 120, 120)),
+                        );
+                    }
+                });
+
+            ui.add_space(4.0);
+            if is_running {
+                if ui
+                    .add(
+                        egui::Button::new("Stop Desktop")
+                            .min_size(egui::vec2(ui.available_width(), 30.0)),
+                    )
+                    .clicked()
+                {
+                    self.stop_desktop();
+                }
+            } else if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Apply to Desktop")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(214, 65, 65))
+                    .min_size(egui::vec2(ui.available_width(), 32.0)),
+                )
+                .clicked()
+            {
+                self.apply_to_desktop();
+            }
+
             ui.horizontal(|ui| {
                 let pause_lbl = if self.settings.paused {
                     tr(lang, UiKey::Resume)
                 } else {
                     tr(lang, UiKey::Pause)
                 };
-                if ui.button(pause_lbl).clicked() {
+                if ui
+                    .add(egui::Button::new(pause_lbl).min_size(egui::vec2(82.0, 28.0)))
+                    .clicked()
+                {
                     self.settings.paused = !self.settings.paused;
+                    self.sync_desktop_if_running();
                 }
-                if ui.button("Next").clicked() {
+                if ui
+                    .add(egui::Button::new("Next").min_size(egui::vec2(82.0, 28.0)))
+                    .clicked()
+                {
                     self.step_playlist(1);
                 }
             });
 
-            if ui.button(tr(lang, UiKey::ImportPhoto)).clicked() {
+            ui.separator();
+            if ui
+                .add(
+                    egui::Button::new(tr(lang, UiKey::ImportPhoto))
+                        .min_size(egui::vec2(ui.available_width(), 28.0)),
+                )
+                .clicked()
+            {
                 self.import_photo();
             }
-            if ui.button(tr(lang, UiKey::ExportGif)).clicked() {
+            if ui
+                .add(
+                    egui::Button::new(tr(lang, UiKey::ExportGif))
+                        .min_size(egui::vec2(ui.available_width(), 28.0)),
+                )
+                .clicked()
+            {
                 self.export_gif();
             }
 
-            ui.separator();
-            ui.label(egui::RichText::new(format!("Active: {}", self.settings.wallpaper)).small());
-            ui.label(
-                egui::RichText::new(format!("Frame: {:.2} ms", self.last_fps_ms))
-                    .small()
-                    .weak(),
-            );
-            if let Some(meta) = find_wallpaper(&self.settings.wallpaper) {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(format!("Category: {:?}", meta.category))
+                    egui::RichText::new(format!("Frame: {:.2} ms", self.last_fps_ms))
                         .small()
                         .weak(),
                 );
-            }
+                ui.label(
+                    egui::RichText::new(format!("Active: {}", self.settings.wallpaper))
+                        .small()
+                        .weak(),
+                );
+            });
         });
     }
 
-    fn render_live_preview_box(&mut self, ui: &mut egui::Ui, max_h: f32) {
+    fn render_live_preview_box(&mut self, ui: &mut egui::Ui, target_w: f32, target_h: f32) {
         if let Some(tex) = &self.preview_tex {
-            let avail_w = ui.available_width();
             let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
-            let h = max_h.min(avail_w / aspect.max(0.5));
-            let w = (h * aspect).min(avail_w);
+            let mut w = target_w;
+            let mut h = w / aspect.max(0.5);
+            if h > target_h {
+                h = target_h;
+                w = h * aspect;
+            }
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(rect.expand(2.0), 8.0, egui::Color32::from_rgb(38, 45, 62));
             ui.painter().image(
                 tex.id(),
                 rect,
@@ -640,21 +1054,178 @@ impl HaemoApp {
                 }
                 if resp.drag_stopped() {
                     self.dragging_tile = None;
+                    self.sync_desktop_if_running();
                 }
             }
         }
     }
 
     fn render_library_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.render_live_preview_box(ui, 260.0);
+        // Hero Banner: Live Preview on Left + Quick Inspector on Right (no wasted black void)
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(18, 22, 31))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(38, 45, 62),
+            ))
+            .corner_radius(10)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let preview_w = (ui.available_width() * 0.54).clamp(320.0, 560.0);
+                    self.render_live_preview_box(ui, preview_w, 250.0);
+                    ui.add_space(12.0);
+
+                    ui.vertical(|ui| {
+                        let meta = find_wallpaper(&self.settings.wallpaper);
+                        let title = meta.map(|m| m.name).unwrap_or(&self.settings.wallpaper);
+                        let cat = meta
+                            .map(|m| format!("{:?}", m.category))
+                            .unwrap_or_default();
+                        let desc = meta.map(|m| m.description).unwrap_or("");
+
+                        ui.heading(egui::RichText::new(title).strong().size(20.0));
+                        ui.label(
+                            egui::RichText::new(format!("{} • {cat}", self.settings.wallpaper))
+                                .small()
+                                .color(egui::Color32::from_rgb(255, 120, 120)),
+                        );
+                        if !desc.is_empty() {
+                            ui.label(egui::RichText::new(desc).small().weak());
+                        }
+                        ui.add_space(4.0);
+
+                        let mut changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label("Look:");
+                            egui::ComboBox::from_id_salt("hero_look")
+                                .selected_text(self.settings.char_look.display_name())
+                                .show_ui(ui, |ui| {
+                                    for &look in CharLook::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.char_look,
+                                                look,
+                                                look.display_name(),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label("Theme:");
+                            let cur_id = self.settings.color_theme.id();
+                            egui::ComboBox::from_id_salt("hero_theme")
+                                .selected_text(if cur_id.is_empty() {
+                                    "Original"
+                                } else {
+                                    cur_id.as_str()
+                                })
+                                .show_ui(ui, |ui| {
+                                    for &(id, label, _) in ColorTheme::PRESETS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.color_theme,
+                                                ColorTheme::from_str_id(id),
+                                                label,
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.settings.post_effects.glow, 0.0..=1.0)
+                                    .text("Glow"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.settings.speed, 0.2..=3.0)
+                                    .text("Speed"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label("FPS:");
+                            for p in ["saver", "balanced", "smooth", "max"] {
+                                if ui
+                                    .selectable_value(&mut self.settings.fps_profile, p.into(), p)
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        if changed {
+                            self.sync_desktop_if_running();
+                            let _ = self.settings.save();
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Apply to Desktop")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(214, 65, 65))
+                                    .min_size(egui::vec2(150.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.apply_to_desktop();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Save Defaults")
+                                        .min_size(egui::vec2(110.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.save_settings();
+                            }
+                        });
+                    });
+                });
+            });
+
         ui.add_space(6.0);
 
+        // Search + count bar
         ui.horizontal(|ui| {
-            ui.label("Search:");
-            ui.text_edit_singleline(&mut self.search);
-            ui.label(format!("{} built-in wallpapers", ALL_WALLPAPERS.len()));
+            ui.label(egui::RichText::new("Search:").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("matrix, torus, sakura, clock...")
+                    .desired_width(260.0),
+            );
+            if !self.search.is_empty() && ui.button("Clear").clicked() {
+                self.search.clear();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} built-in wallpapers", ALL_WALLPAPERS.len()))
+                        .weak(),
+                );
+            });
         });
 
+        // Category pills
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.category_filter.is_none(), "All")
@@ -673,6 +1244,7 @@ impl HaemoApp {
         });
         ui.separator();
 
+        // Properly aligned multi-column Grid (NO stair-stepping!)
         let query = self.search.trim().to_ascii_lowercase();
         let filtered: Vec<_> = ALL_WALLPAPERS
             .iter()
@@ -684,52 +1256,92 @@ impl HaemoApp {
             })
             .collect();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for wp in filtered {
-                    let is_active = self.settings.wallpaper == wp.id;
-                    let thumb = self.get_or_render_thumb(ctx, wp.id);
-                    let frame = egui::Frame::group(ui.style()).stroke(if is_active {
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 92, 92))
-                    } else {
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70))
+        let avail = ui.available_width();
+        let cols = ((avail / 220.0).floor() as usize).clamp(2, 5);
+        let spacing = 10.0_f32;
+        let card_w = ((avail - spacing * (cols as f32)) / cols as f32).max(170.0);
+        let thumb_h = (card_w * 0.54).clamp(86.0, 120.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("wallpaper_grid")
+                    .num_columns(cols)
+                    .spacing([spacing, spacing])
+                    .show(ui, |ui| {
+                        for (i, wp) in filtered.iter().enumerate() {
+                            let is_active = self.settings.wallpaper == wp.id;
+                            let thumb = self.get_or_render_thumb(ctx, wp.id);
+                            let border = if is_active {
+                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 92, 92))
+                            } else {
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 52, 70))
+                            };
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(24, 29, 41))
+                                .stroke(border)
+                                .corner_radius(8)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w - 18.0);
+                                    ui.vertical(|ui| {
+                                        let img_w = card_w - 18.0;
+                                        let img_resp = ui.add(
+                                            egui::Image::new((
+                                                thumb.id(),
+                                                egui::vec2(img_w, thumb_h),
+                                            ))
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if img_resp.clicked() {
+                                            self.select_wallpaper(wp.id, false);
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(wp.name).strong())
+                                                .truncate(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(wp.id).small().weak(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let btn = if is_active {
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Desktop")
+                                                                .small()
+                                                                .color(egui::Color32::WHITE),
+                                                        )
+                                                        .fill(egui::Color32::from_rgb(214, 65, 65))
+                                                    } else {
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Apply").small(),
+                                                        )
+                                                    };
+                                                    if ui.add(btn).clicked() {
+                                                        self.select_wallpaper(wp.id, true);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                });
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
                     });
-                    frame.show(ui, |ui| {
-                        ui.set_width(172.0);
-                        ui.image((thumb.id(), egui::vec2(160.0, 92.0)));
-                        ui.label(egui::RichText::new(wp.name).strong());
-                        let mut flags = String::new();
-                        if wp.supports_mouse {
-                            flags.push_str("M ");
-                        }
-                        if wp.supports_audio {
-                            flags.push_str("A ");
-                        }
-                        if wp.is_game {
-                            flags.push_str("G ");
-                        }
-                        if wp.is_editor {
-                            flags.push_str("E ");
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{} {flags}", wp.id))
-                                .small()
-                                .weak(),
-                        );
-                        if ui
-                            .button(if is_active { "Active" } else { "Apply" })
-                            .clicked()
-                        {
-                            self.select_wallpaper(wp.id);
-                        }
-                    });
-                }
             });
-        });
     }
 
     fn render_editor_tab(&mut self, ui: &mut egui::Ui) {
-        self.render_live_preview_box(ui, 340.0);
+        let preview_w = (ui.available_width() - 24.0).clamp(480.0, 920.0);
+        self.render_live_preview_box(ui, preview_w, 340.0);
         ui.separator();
 
         ui.horizontal_wrapped(|ui| {
@@ -738,6 +1350,7 @@ impl HaemoApp {
                 if ui.button(name).clicked() {
                     self.engine.layout = doc;
                     self.selected_tile = Some(0);
+                    self.sync_desktop_if_running();
                 }
             }
             if ui.button("Export .asciilive").clicked() {
@@ -765,6 +1378,7 @@ impl HaemoApp {
                         Ok(Ok(env)) => {
                             self.engine.layout = env.layout;
                             self.selected_tile = Some(0);
+                            self.sync_desktop_if_running();
                             self.toast("Imported layout");
                         }
                         Ok(Err(e)) => self.toast(e),
@@ -784,10 +1398,16 @@ impl HaemoApp {
                     .clicked()
                 {
                     self.engine.layout.bg.style = st.into();
+                    self.sync_desktop_if_running();
                 }
             }
             ui.label("Dim:");
-            ui.add(egui::Slider::new(&mut self.engine.layout.bg.dim, 0.1..=1.0));
+            if ui
+                .add(egui::Slider::new(&mut self.engine.layout.bg.dim, 0.1..=1.0))
+                .changed()
+            {
+                self.sync_desktop_if_running();
+            }
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -800,45 +1420,54 @@ impl HaemoApp {
                         .tiles
                         .push(TileSpec::new(id, tt, 0.5, 0.5));
                     self.selected_tile = Some(self.engine.layout.tiles.len() - 1);
+                    self.sync_desktop_if_running();
                 }
             }
         });
 
         ui.separator();
         let mut to_remove = None;
-        for (idx, tile) in self.engine.layout.tiles.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(
-                        self.selected_tile == Some(idx),
-                        format!("{} ({})", tile.tile_type.display_name(), tile.id),
-                    )
-                    .clicked()
-                {
-                    self.selected_tile = Some(idx);
-                }
-                ui.label("Frame:");
-                egui::ComboBox::from_id_salt(format!("frame_{idx}"))
-                    .selected_text(&tile.frame)
-                    .show_ui(ui, |ui| {
-                        for f in ["none", "panel", "line", "round", "double", "ascii"] {
-                            ui.selectable_value(&mut tile.frame, f.into(), f);
-                        }
-                    });
-                ui.add(egui::Slider::new(&mut tile.x, 0.05..=0.95).prefix("x:"));
-                ui.add(egui::Slider::new(&mut tile.y, 0.05..=0.95).prefix("y:"));
-                if ui.button("Delete").clicked() {
-                    to_remove = Some(idx);
-                }
-            });
-        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (idx, tile) in self.engine.layout.tiles.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.selected_tile == Some(idx),
+                            format!("{} ({})", tile.tile_type.display_name(), tile.id),
+                        )
+                        .clicked()
+                    {
+                        self.selected_tile = Some(idx);
+                    }
+                    ui.label("Frame:");
+                    egui::ComboBox::from_id_salt(format!("frame_{idx}"))
+                        .selected_text(&tile.frame)
+                        .show_ui(ui, |ui| {
+                            for f in ["none", "panel", "line", "round", "double", "ascii"] {
+                                ui.selectable_value(&mut tile.frame, f.into(), f);
+                            }
+                        });
+                    ui.add(egui::Slider::new(&mut tile.x, 0.05..=0.95).prefix("x:"));
+                    ui.add(egui::Slider::new(&mut tile.y, 0.05..=0.95).prefix("y:"));
+                    if ui.button("Delete").clicked() {
+                        to_remove = Some(idx);
+                    }
+                });
+            }
+        });
         if let Some(idx) = to_remove {
             self.engine.layout.tiles.remove(idx);
             self.selected_tile = None;
+            self.sync_desktop_if_running();
         }
-        if ui.button("Save Layout").clicked() {
-            self.save_settings();
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Save Layout").clicked() {
+                self.save_settings();
+            }
+            if ui.button("Apply kacheln to Desktop").clicked() {
+                self.select_wallpaper("kacheln", true);
+            }
+        });
     }
 
     fn render_schedule_tab(&mut self, ui: &mut egui::Ui) {
@@ -909,7 +1538,7 @@ impl HaemoApp {
         ui.label(format!(
             "Static index URL: {DEFAULT_COMMUNITY_INDEX_URL} (fetched only on demand)."
         ));
-        if ui.button("Parse Sample / Check Schema").clicked() {
+        if ui.button("Check Schema").clicked() {
             let sample = r#"{"version":1,"updated":"2026-12-29","items":[]}"#;
             match parse_community_index(sample) {
                 Ok(idx) => {
@@ -936,162 +1565,170 @@ impl HaemoApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Appearance & Renderer");
-        ui.horizontal(|ui| {
-            ui.label("Character Look:");
-            egui::ComboBox::from_id_salt("look_cb")
-                .selected_text(self.settings.char_look.display_name())
-                .show_ui(ui, |ui| {
-                    for &look in CharLook::ALL {
-                        ui.selectable_value(
-                            &mut self.settings.char_look,
-                            look,
-                            look.display_name(),
-                        );
-                    }
-                });
-
-            ui.label("Color Theme:");
-            let cur_theme_id = self.settings.color_theme.id();
-            egui::ComboBox::from_id_salt("theme_cb")
-                .selected_text(if cur_theme_id.is_empty() {
-                    "Original"
-                } else {
-                    cur_theme_id.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    for &(id, label, _) in ColorTheme::PRESETS {
-                        let t = ColorTheme::from_str_id(id);
-                        ui.selectable_value(&mut self.settings.color_theme, t, label);
-                    }
-                });
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("FPS Profile:");
-            for p in ["saver", "balanced", "smooth", "max"] {
-                ui.selectable_value(&mut self.settings.fps_profile, p.into(), p);
-            }
-            ui.label(format!("({} FPS)", self.settings.target_fps()));
-        });
-
-        ui.add(egui::Slider::new(&mut self.settings.font_size, 8.0..=32.0).text("Font Size"));
-        ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).text("Animation Speed"));
-        ui.add(egui::Slider::new(&mut self.settings.post_effects.glow, 0.0..=1.0).text("Glow"));
-        ui.add(
-            egui::Slider::new(&mut self.settings.post_effects.scan, 0.0..=1.0).text("Scanlines"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.settings.post_effects.curve, 0.0..=1.0)
-                .text("CRT Curvature"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.settings.post_effects.chroma, 0.0..=1.0)
-                .text("Chromatic Aberration"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.settings.post_effects.vignette, 0.0..=1.0).text("Vignette"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.settings.post_effects.grain, 0.0..=1.0).text("Film Grain"),
-        );
-        ui.add(egui::Slider::new(&mut self.settings.post_effects.glitch, 0.0..=1.0).text("Glitch"));
-
-        ui.horizontal(|ui| {
-            ui.label("Desktop Pet:");
-            for (kind, name) in [
-                (PetKind::None, "None"),
-                (PetKind::Cat, "Cat"),
-                (PetKind::Goldfish, "Goldfish"),
-            ] {
-                ui.selectable_value(&mut self.settings.pet, kind, name);
-            }
-            ui.label("Language:");
-            egui::ComboBox::from_id_salt("lang_cb")
-                .selected_text(self.lang().native_name())
-                .show_ui(ui, |ui| {
-                    for &l in Lang::ALL {
-                        ui.selectable_value(
-                            &mut self.settings.language,
-                            l.code().into(),
-                            l.native_name(),
-                        );
-                    }
-                });
-        });
-
-        ui.separator();
-        ui.heading("Windows Integration");
-        ui.horizontal(|ui| {
-            ui.label("Embed Mode:");
-            for m in [
-                EmbedMode::Auto,
-                EmbedMode::Classic,
-                EmbedMode::Raised,
-                EmbedMode::RaisedLayered,
-                EmbedMode::Window,
-            ] {
-                ui.selectable_value(
-                    &mut self.settings.embed_mode,
-                    m.id().into(),
-                    format!("{m:?}"),
-                );
-            }
-        });
-        ui.checkbox(
-            &mut self.settings.pause_on_fullscreen,
-            "Pause on fullscreen app",
-        );
-        ui.checkbox(
-            &mut self.settings.pause_when_covered,
-            "Pause when desktop covered (≥96%)",
-        );
-        ui.checkbox(&mut self.settings.pause_on_battery, "Pause on battery");
-        ui.checkbox(&mut self.settings.span, "Span across all monitors");
-        if ui
-            .checkbox(&mut self.autostart_enabled, "Start with Windows")
-            .changed()
-        {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("haemoascii.exe"));
-            let _ = Autostart::set_enabled(self.autostart_enabled, &exe.to_string_lossy());
-        }
-
-        let mons = enumerate_monitors();
-        let vs = virtual_screen();
-        ui.label(format!(
-            "Monitors detected: {} (virtual {}x{})",
-            mons.len(),
-            vs.width(),
-            vs.height()
-        ));
-
-        ui.separator();
-        ui.heading("Performance & Updates");
-        let p = self.perf.sample();
-        ui.label(format!(
-            "App Working Set: {:.1} MB | Private: {:.1} MB | App CPU: {:.1}% | System RAM: {:.1}% | System CPU: {:.1}%",
-            p.working_set_mb, p.private_mb, p.cpu_pct, self.live.system.ram_pct, self.live.system.cpu_pct
-        ));
-        ui.horizontal(|ui| {
-            if ui.button("Save Settings").clicked() {
-                self.save_settings();
-            }
-            if ui.button("Check for Updates").clicked() {
-                match check_latest_release(env!("CARGO_PKG_VERSION")) {
-                    Ok(info) => {
-                        if info.is_newer {
-                            self.update_status = format!("Update available: {}", info.version);
-                        } else {
-                            self.update_status = "You are on the latest version.".into();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Appearance & Renderer");
+            ui.horizontal(|ui| {
+                ui.label("Character Look:");
+                egui::ComboBox::from_id_salt("look_cb")
+                    .selected_text(self.settings.char_look.display_name())
+                    .show_ui(ui, |ui| {
+                        for &look in CharLook::ALL {
+                            ui.selectable_value(
+                                &mut self.settings.char_look,
+                                look,
+                                look.display_name(),
+                            );
                         }
-                        self.update_info = Some(info);
-                    }
-                    Err(e) => self.update_status = format!("Update check unavailable: {e}"),
+                    });
+
+                ui.label("Color Theme:");
+                let cur_theme_id = self.settings.color_theme.id();
+                egui::ComboBox::from_id_salt("theme_cb")
+                    .selected_text(if cur_theme_id.is_empty() {
+                        "Original"
+                    } else {
+                        cur_theme_id.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for &(id, label, _) in ColorTheme::PRESETS {
+                            let t = ColorTheme::from_str_id(id);
+                            ui.selectable_value(&mut self.settings.color_theme, t, label);
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("FPS Profile:");
+                for p in ["saver", "balanced", "smooth", "max"] {
+                    ui.selectable_value(&mut self.settings.fps_profile, p.into(), p);
                 }
+                ui.label(format!("({} FPS)", self.settings.target_fps()));
+            });
+
+            ui.add(egui::Slider::new(&mut self.settings.font_size, 8.0..=32.0).text("Font Size"));
+            ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).text("Animation Speed"));
+            ui.add(egui::Slider::new(&mut self.settings.post_effects.glow, 0.0..=1.0).text("Glow"));
+            ui.add(
+                egui::Slider::new(&mut self.settings.post_effects.scan, 0.0..=1.0)
+                    .text("Scanlines"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.post_effects.curve, 0.0..=1.0)
+                    .text("CRT Curvature"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.post_effects.chroma, 0.0..=1.0)
+                    .text("Chromatic Aberration"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.post_effects.vignette, 0.0..=1.0)
+                    .text("Vignette"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.post_effects.grain, 0.0..=1.0)
+                    .text("Film Grain"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.post_effects.glitch, 0.0..=1.0).text("Glitch"),
+            );
+
+            ui.horizontal(|ui| {
+                ui.label("Desktop Pet:");
+                for (kind, name) in [
+                    (PetKind::None, "None"),
+                    (PetKind::Cat, "Cat"),
+                    (PetKind::Goldfish, "Goldfish"),
+                ] {
+                    ui.selectable_value(&mut self.settings.pet, kind, name);
+                }
+                ui.label("Language:");
+                egui::ComboBox::from_id_salt("lang_cb")
+                    .selected_text(self.lang().native_name())
+                    .show_ui(ui, |ui| {
+                        for &l in Lang::ALL {
+                            ui.selectable_value(
+                                &mut self.settings.language,
+                                l.code().into(),
+                                l.native_name(),
+                            );
+                        }
+                    });
+            });
+
+            ui.separator();
+            ui.heading("Windows Integration");
+            ui.horizontal(|ui| {
+                ui.label("Embed Mode:");
+                for m in [
+                    EmbedMode::Auto,
+                    EmbedMode::Classic,
+                    EmbedMode::Raised,
+                    EmbedMode::RaisedLayered,
+                    EmbedMode::Window,
+                ] {
+                    ui.selectable_value(
+                        &mut self.settings.embed_mode,
+                        m.id().into(),
+                        format!("{m:?}"),
+                    );
+                }
+            });
+            ui.checkbox(
+                &mut self.settings.pause_on_fullscreen,
+                "Pause on fullscreen app",
+            );
+            ui.checkbox(
+                &mut self.settings.pause_when_covered,
+                "Pause when desktop covered (≥96%)",
+            );
+            ui.checkbox(&mut self.settings.pause_on_battery, "Pause on battery");
+            ui.checkbox(&mut self.settings.span, "Span across all monitors");
+            if ui
+                .checkbox(&mut self.autostart_enabled, "Start with Windows")
+                .changed()
+            {
+                let exe =
+                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("haemoascii.exe"));
+                let _ = Autostart::set_enabled(self.autostart_enabled, &exe.to_string_lossy());
             }
-            if !self.update_status.is_empty() {
-                ui.label(&self.update_status);
-            }
+
+            let mons = enumerate_monitors();
+            let vs = virtual_screen();
+            ui.label(format!(
+                "Monitors detected: {} (virtual {}x{})",
+                mons.len(),
+                vs.width(),
+                vs.height()
+            ));
+
+            ui.separator();
+            ui.heading("Performance & Updates");
+            let p = self.perf.sample();
+            ui.label(format!(
+                "App Working Set: {:.1} MB | Private: {:.1} MB | App CPU: {:.1}% | System RAM: {:.1}% | System CPU: {:.1}%",
+                p.working_set_mb, p.private_mb, p.cpu_pct, self.live.system.ram_pct, self.live.system.cpu_pct
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Save Settings").clicked() {
+                    self.save_settings();
+                }
+                if ui.button("Check for Updates").clicked() {
+                    match check_latest_release(env!("CARGO_PKG_VERSION")) {
+                        Ok(info) => {
+                            if info.is_newer {
+                                self.update_status = format!("Update available: {}", info.version);
+                            } else {
+                                self.update_status = "You are on the latest version.".into();
+                            }
+                            self.update_info = Some(info);
+                        }
+                        Err(e) => self.update_status = format!("Update check unavailable: {e}"),
+                    }
+                }
+                if !self.update_status.is_empty() {
+                    ui.label(&self.update_status);
+                }
+            });
         });
     }
 }
@@ -1127,7 +1764,7 @@ impl eframe::App for HaemoApp {
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(185.0)
+            .exact_width(198.0)
             .show(ctx, |ui| self.render_sidebar(ui));
 
         if let Some((msg, when)) = &self.status_toast {

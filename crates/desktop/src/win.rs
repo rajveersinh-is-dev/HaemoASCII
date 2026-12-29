@@ -17,7 +17,9 @@ mod imp {
         DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, MapWindowPoints, HDC, HMONITOR, MONITORINFOEXW,
+        EnumDisplayMonitors, GetDC, GetMonitorInfoW, MapWindowPoints, ReleaseDC, StretchDIBits,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW,
+        SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -33,11 +35,14 @@ mod imp {
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_LBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow,
-        GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-        SetParent, SetWindowPos, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
-        HWND_BOTTOM, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
-        SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+        FindWindowExW, FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongW,
+        GetWindowRect, IsIconic, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassW,
+        SendMessageTimeoutW, SetParent, SetWindowPos, SystemParametersInfoW, TranslateMessage,
+        WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_BOTTOM, MSG, PM_REMOVE, SMTO_NORMAL,
+        SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOZORDER,
+        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_VISIBLE,
     };
 
     const WM_SPAWN_WORKER: u32 = 0x052C;
@@ -841,6 +846,182 @@ mod imp {
 
     #[allow(dead_code)]
     fn _unused_pwstr(_: PWSTR) {}
+
+    unsafe extern "system" fn desktop_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: Delegates standard Win32 message handling to `DefWindowProcW`.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Borderless Win32 desktop wallpaper surface embedded behind desktop icons via
+    /// [`DesktopEmbedder`] and updated via zero-alloc BGRA `StretchDIBits`.
+    pub struct DesktopCanvasWindow {
+        hwnd: HWND,
+        rect: Rect,
+        embedder: DesktopEmbedder,
+        bgra_buf: Vec<u8>,
+    }
+
+    impl DesktopCanvasWindow {
+        pub fn create(target_rect: Rect, requested_mode: EmbedMode) -> Result<Self, String> {
+            let class_name = to_wide("HaemoASCIIDesktopHost");
+            let title = to_wide("HaemoASCII Desktop");
+            // SAFETY: `GetModuleHandleW(None)` retrieves current exe HINSTANCE.
+            // `RegisterClassW` may fail if already registered, which is harmless.
+            let hinst = unsafe { GetModuleHandleW(None) }
+                .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(desktop_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            // SAFETY: `wc` contains valid pointers for the duration of the call.
+            unsafe {
+                let _ = RegisterClassW(&wc);
+            }
+
+            // Create off-screen first to avoid any visual flash before embedding.
+            // SAFETY: Class is registered above, pointers are valid NUL-terminated UTF-16.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    -32000,
+                    -32000,
+                    target_rect.width().max(1),
+                    target_rect.height().max(1),
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+            }
+            .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+            let embedder =
+                match DesktopEmbedder::attach(hwnd.0 as isize, target_rect, requested_mode) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        // SAFETY: Destroying the valid HWND we just created.
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        return Err(err);
+                    }
+                };
+
+            Ok(Self {
+                hwnd,
+                rect: target_rect,
+                embedder,
+                bgra_buf: Vec::new(),
+            })
+        }
+
+        pub fn hwnd(&self) -> isize {
+            self.hwnd.0 as isize
+        }
+
+        pub fn mode(&self) -> EmbedMode {
+            self.embedder.mode
+        }
+
+        pub fn is_alive(&self) -> bool {
+            self.embedder.is_alive()
+        }
+
+        /// Pump pending Win32 messages without blocking.
+        pub fn pump_messages(&self) {
+            let mut msg = MSG::default();
+            // SAFETY: `msg` is valid stack memory; drains queued messages for this thread.
+            unsafe {
+                while PeekMessageW(&mut msg, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        /// Blit an RGBA frame onto the embedded desktop window using a reused BGRA buffer.
+        pub fn present_rgba(&mut self, rgba: &[u8], width: u32, height: u32) {
+            let expected = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
+            if width == 0 || height == 0 || rgba.len() < expected {
+                return;
+            }
+            self.bgra_buf.resize(expected, 255);
+            for (dst, src) in self
+                .bgra_buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgba[..expected].as_chunks::<4>().0.iter())
+            {
+                dst[0] = src[2]; // B
+                dst[1] = src[1]; // G
+                dst[2] = src[0]; // R
+                dst[3] = 255; // A
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let dst_w = self.rect.width().max(1);
+            let dst_h = self.rect.height().max(1);
+
+            // SAFETY: Valid window DC paired with `ReleaseDC`; `bmi` and `bgra_buf` are valid
+            // and match `width` x `height` x 4 bytes for the duration of `StretchDIBits`.
+            unsafe {
+                let hdc = GetDC(Some(self.hwnd));
+                if !hdc.is_invalid() {
+                    let _ = StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        Some(self.bgra_buf.as_ptr() as *const _),
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                    let _ = ReleaseDC(Some(self.hwnd), hdc);
+                }
+            }
+        }
+    }
+
+    impl Drop for DesktopCanvasWindow {
+        fn drop(&mut self) {
+            // SAFETY: Destroys our owned window handle and refreshes the system wallpaper.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            refresh_system_wallpaper();
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -979,6 +1160,30 @@ mod imp {
     }
 
     pub fn set_dwm_dark_titlebar(_hwnd: isize, _dark: bool) {}
+
+    pub struct DesktopCanvasWindow;
+
+    impl DesktopCanvasWindow {
+        pub fn create(_target_rect: Rect, _requested_mode: EmbedMode) -> Result<Self, String> {
+            Err("Desktop embedding is only supported on Windows".into())
+        }
+
+        pub fn hwnd(&self) -> isize {
+            0
+        }
+
+        pub fn mode(&self) -> EmbedMode {
+            EmbedMode::Window
+        }
+
+        pub fn is_alive(&self) -> bool {
+            false
+        }
+
+        pub fn pump_messages(&self) {}
+
+        pub fn present_rgba(&mut self, _rgba: &[u8], _width: u32, _height: u32) {}
+    }
 }
 
 pub use imp::*;
