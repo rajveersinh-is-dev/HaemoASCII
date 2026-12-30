@@ -1102,6 +1102,20 @@ mod imp {
         }
     }
 
+    /// Find an existing window by exact title (even if hidden in tray), show it, and focus it.
+    pub fn find_and_focus_window(title: &str) -> bool {
+        let title_w = to_wide(title);
+        // SAFETY: `title_w` is NUL-terminated UTF-16; checks non-zero HWND before focusing.
+        let hwnd = unsafe { FindWindowW(None, PCWSTR(title_w.as_ptr())) }.ok();
+        if let Some(h) = hwnd {
+            if !h.0.is_null() {
+                show_and_focus_window(h.0 as isize);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Show, restore, and bring a top-level window handle to the foreground directly via Win32.
     pub fn show_and_focus_window(hwnd: isize) {
         if hwnd == 0 {
@@ -1548,6 +1562,9 @@ mod imp {
     pub fn set_dwm_dark_titlebar(_hwnd: isize, _dark: bool) {}
     pub fn trim_working_set() {}
     pub fn show_and_focus_window(_hwnd: isize) {}
+    pub fn find_and_focus_window(_title: &str) -> bool {
+        false
+    }
 
     pub struct DesktopCanvasWindow;
 

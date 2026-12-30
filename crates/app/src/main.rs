@@ -9,9 +9,10 @@ use community::{
     DEFAULT_COMMUNITY_INDEX_URL,
 };
 use desktop::{
-    enumerate_monitors, refresh_system_wallpaper, show_and_focus_window, trim_working_set,
-    virtual_screen, Autostart, DesktopCanvasWindow, EmbedMode, MouseTracker, PerfMonitor,
-    ScreenSaverArgs, SystemStats, SystemTray, TrayAction, VisibilityWatcher,
+    enumerate_monitors, find_and_focus_window, refresh_system_wallpaper, show_and_focus_window,
+    trim_working_set, virtual_screen, Autostart, DesktopCanvasWindow, EmbedMode, MouseTracker,
+    PerfMonitor, ScreenSaverArgs, SingleInstance, SystemStats, SystemTray, TrayAction,
+    VisibilityWatcher,
 };
 use eframe::egui;
 use haemocore::{
@@ -311,10 +312,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Enforce single running instance for GUI mode; focus existing window if already running.
+    let _single_instance = SingleInstance::acquire();
+    if !args.screensaver && _single_instance.is_already_running() {
+        find_and_focus_window("HaemoASCII — Native Rust ASCII Live Wallpaper");
+        return Ok(());
+    }
+
     let is_screensaver = args.screensaver;
     let start_in_tray = args.tray;
     let mut app_settings = AppSettings::load();
-    let autostart_desktop = args.wallpaper.is_some() || start_in_tray;
+    let autostart_desktop =
+        args.wallpaper.is_some() || start_in_tray || app_settings.auto_restore_desktop;
     if let Some(id) = args.wallpaper {
         if find_wallpaper(&id).is_some() {
             app_settings.wallpaper = id;
@@ -791,6 +800,21 @@ impl HaemoApp {
         }
     }
 
+    fn pick_random_wallpaper(&mut self) {
+        let count = ALL_WALLPAPERS.len();
+        if count == 0 {
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0);
+        let idx = (nanos + self.engine.time.to_bits() as usize) % count;
+        let id = ALL_WALLPAPERS[idx].id;
+        self.select_wallpaper(id, true);
+        self.toast(format!("Random wallpaper: {id}"));
+    }
+
     fn step_playlist(&mut self, dir: isize) {
         let len = self.settings.playlist.items.len();
         if len == 0 {
@@ -1130,6 +1154,15 @@ impl HaemoApp {
                     self.step_playlist(1);
                 }
             });
+            if ui
+                .add(
+                    egui::Button::new("Random Wallpaper")
+                        .min_size(egui::vec2(ui.available_width(), 28.0)),
+                )
+                .clicked()
+            {
+                self.pick_random_wallpaper();
+            }
 
             ui.separator();
             if ui
@@ -1889,6 +1922,12 @@ impl HaemoApp {
             if ui.button("Save Layout").clicked() {
                 self.save_settings();
             }
+            if ui.button("Reset Layout").clicked() {
+                self.engine.layout = LayoutDoc::default_layout();
+                self.selected_tile = Some(0);
+                self.sync_desktop_if_running();
+                self.toast("Layout reset to default");
+            }
             if ui.button("Apply kacheln to Desktop").clicked() {
                 self.select_wallpaper("kacheln", true);
             }
@@ -2114,6 +2153,10 @@ impl HaemoApp {
             );
             ui.checkbox(&mut self.settings.pause_on_battery, "Pause on battery");
             ui.checkbox(&mut self.settings.span, "Span across all monitors");
+            ui.checkbox(
+                &mut self.settings.auto_restore_desktop,
+                "Restore desktop wallpaper on launch",
+            );
             if ui
                 .checkbox(&mut self.autostart_enabled, "Start with Windows")
                 .changed()
@@ -2213,6 +2256,36 @@ impl eframe::App for HaemoApp {
         if self.hidden_in_tray {
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
+        }
+
+        // Keyboard QoL shortcuts inside the app window.
+        let (save_sc, tab_sc, clear_esc) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let save = ctrl && i.key_pressed(egui::Key::S);
+            let tab = if ctrl && i.key_pressed(egui::Key::Num1) {
+                Some(NavTab::Library)
+            } else if ctrl && i.key_pressed(egui::Key::Num2) {
+                Some(NavTab::Editor)
+            } else if ctrl && i.key_pressed(egui::Key::Num3) {
+                Some(NavTab::Schedule)
+            } else if ctrl && i.key_pressed(egui::Key::Num4) {
+                Some(NavTab::Community)
+            } else if ctrl && i.key_pressed(egui::Key::Num5) {
+                Some(NavTab::Settings)
+            } else {
+                None
+            };
+            let esc = i.key_pressed(egui::Key::Escape);
+            (save, tab, esc)
+        });
+        if save_sc {
+            self.save_settings();
+        }
+        if let Some(t) = tab_sc {
+            self.tab = t;
+        }
+        if clear_esc && self.tab == NavTab::Library && !self.search.is_empty() {
+            self.search.clear();
         }
 
         self.thumb_budget_remaining = 4;
