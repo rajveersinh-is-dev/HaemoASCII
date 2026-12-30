@@ -7,6 +7,9 @@ mod imp {
     use haemocore::{MouseState, SystemSnapshot};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::{self, JoinHandle};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Foundation::{
@@ -34,15 +37,21 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_LBUTTON,
     };
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-        FindWindowExW, FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongW,
-        GetWindowRect, IsIconic, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassW,
-        SendMessageTimeoutW, SetParent, SetWindowPos, SystemParametersInfoW, TranslateMessage,
-        WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_BOTTOM, MSG, PM_REMOVE, SMTO_NORMAL,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
+        IsWindowVisible, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SendMessageTimeoutW, SetForegroundWindow, SetParent, SetWindowPos, SystemParametersInfoW,
+        TrackPopupMenu, TranslateMessage, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_BOTTOM,
+        HWND_MESSAGE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SMTO_NORMAL,
         SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOZORDER,
-        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-        WS_VISIBLE,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     const WM_SPAWN_WORKER: u32 = 0x052C;
@@ -1022,6 +1031,268 @@ mod imp {
             refresh_system_wallpaper();
         }
     }
+
+    const WM_TRAY_ICON: u32 = WM_APP + 17;
+    const TRAY_ICON_ID: u32 = 1;
+    const MENU_OPEN: usize = 1001;
+    const MENU_PAUSE: usize = 1002;
+    const MENU_NEXT: usize = 1003;
+    const MENU_EXIT: usize = 1004;
+
+    static TRAY_TX: OnceLock<Mutex<Option<Sender<crate::TrayAction>>>> = OnceLock::new();
+
+    fn send_tray_action(action: crate::TrayAction) {
+        if let Some(m) = TRAY_TX.get() {
+            if let Ok(guard) = m.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn tray_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        match msg {
+            WM_TRAY_ICON => {
+                let evt = (lparam.0 as u32) & 0xFFFF;
+                match evt {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        send_tray_action(crate::TrayAction::OpenGallery);
+                    }
+                    WM_RBUTTONUP => {
+                        // SAFETY: Creating a transient Win32 popup menu tied to `hwnd`.
+                        unsafe {
+                            if let Ok(menu) = CreatePopupMenu() {
+                                let open_lbl = to_wide("Open HaemoASCII");
+                                let pause_lbl = to_wide("Pause / Resume");
+                                let next_lbl = to_wide("Next Wallpaper");
+                                let exit_lbl = to_wide("Exit");
+                                let _ = AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    MENU_OPEN,
+                                    PCWSTR(open_lbl.as_ptr()),
+                                );
+                                let _ = AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    MENU_PAUSE,
+                                    PCWSTR(pause_lbl.as_ptr()),
+                                );
+                                let _ = AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    MENU_NEXT,
+                                    PCWSTR(next_lbl.as_ptr()),
+                                );
+                                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                let _ = AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    MENU_EXIT,
+                                    PCWSTR(exit_lbl.as_ptr()),
+                                );
+
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                // Required by Win32 so menu dismisses when clicking elsewhere.
+                                let _ = SetForegroundWindow(hwnd);
+                                let cmd = TrackPopupMenu(
+                                    menu,
+                                    TPM_RETURNCMD
+                                        | TPM_RIGHTBUTTON
+                                        | TPM_BOTTOMALIGN
+                                        | TPM_LEFTALIGN,
+                                    pt.x,
+                                    pt.y,
+                                    Some(0),
+                                    hwnd,
+                                    None,
+                                );
+                                let _ = DestroyMenu(menu);
+
+                                match cmd.0 as usize {
+                                    MENU_OPEN => send_tray_action(crate::TrayAction::OpenGallery),
+                                    MENU_PAUSE => send_tray_action(crate::TrayAction::TogglePause),
+                                    MENU_NEXT => send_tray_action(crate::TrayAction::NextWallpaper),
+                                    MENU_EXIT => send_tray_action(crate::TrayAction::Exit),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                windows::Win32::Foundation::LRESULT(0)
+            }
+            WM_CLOSE => {
+                // SAFETY: Valid window handle owned by tray thread.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                windows::Win32::Foundation::LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: Ends message loop on tray thread only.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                windows::Win32::Foundation::LRESULT(0)
+            }
+            _ => {
+                // SAFETY: Delegates remaining messages to Win32 default handler.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    /// Native Win32 notification-area (system tray) icon running on a lightweight
+    /// message-only window thread.
+    pub struct SystemTray {
+        rx: Receiver<crate::TrayAction>,
+        hwnd: isize,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl SystemTray {
+        pub fn spawn(tooltip: &str) -> Result<Self, String> {
+            let (tx, rx) = mpsc::channel();
+            let slot = TRAY_TX.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(tx);
+            }
+
+            let (hwnd_tx, hwnd_rx) = mpsc::channel::<Result<isize, String>>();
+            let tip = tooltip.to_string();
+
+            let join = thread::spawn(move || {
+                let class_name = to_wide("HaemoASCIITrayHost");
+                let title = to_wide("HaemoASCII Tray");
+                // SAFETY: Current module handle and valid static window class fields.
+                let hinst = match unsafe { GetModuleHandleW(None) } {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = hwnd_tx.send(Err(format!("GetModuleHandleW failed: {e}")));
+                        return;
+                    }
+                };
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(tray_wndproc),
+                    hInstance: hinst.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                // SAFETY: `wc` pointers stay valid for `RegisterClassW`.
+                unsafe {
+                    let _ = RegisterClassW(&wc);
+                }
+
+                // SAFETY: Creates a message-only window (`HWND_MESSAGE`) owned by this thread.
+                let hwnd = match unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOOLWINDOW,
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        Some(hinst.into()),
+                        None,
+                    )
+                } {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = hwnd_tx.send(Err(format!("Tray CreateWindowExW failed: {e}")));
+                        return;
+                    }
+                };
+
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ICON_ID,
+                    uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                    uCallbackMessage: WM_TRAY_ICON,
+                    // SAFETY: Loads the standard system application icon (`IDI_APPLICATION`).
+                    hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+                    ..Default::default()
+                };
+                let tip_u16 = to_wide(&tip);
+                let copy_len = tip_u16.len().min(nid.szTip.len().saturating_sub(1));
+                nid.szTip[..copy_len].copy_from_slice(&tip_u16[..copy_len]);
+
+                // SAFETY: `nid` is fully initialized with valid `hWnd` and `cbSize`.
+                let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+                if !added {
+                    // SAFETY: Cleanup owned window on failure.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    let _ = hwnd_tx.send(Err("Shell_NotifyIconW(NIM_ADD) failed".into()));
+                    return;
+                }
+
+                let _ = hwnd_tx.send(Ok(hwnd.0 as isize));
+
+                let mut msg = MSG::default();
+                // SAFETY: Standard Win32 message pump for this thread's message-only window.
+                unsafe {
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+            });
+
+            let hwnd = hwnd_rx
+                .recv()
+                .map_err(|_| "Tray thread exited unexpectedly".to_string())??;
+            Ok(Self {
+                rx,
+                hwnd,
+                join: Some(join),
+            })
+        }
+
+        /// Drain the next pending tray action, if any.
+        pub fn try_recv(&self) -> Option<crate::TrayAction> {
+            self.rx.try_recv().ok()
+        }
+    }
+
+    impl Drop for SystemTray {
+        fn drop(&mut self) {
+            if let Some(m) = TRAY_TX.get() {
+                if let Ok(mut guard) = m.lock() {
+                    *guard = None;
+                }
+            }
+            if self.hwnd != 0 {
+                // SAFETY: Posts `WM_CLOSE` to our owned tray thread window.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(self.hwnd as *mut _)),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1183,6 +1454,18 @@ mod imp {
         pub fn pump_messages(&self) {}
 
         pub fn present_rgba(&mut self, _rgba: &[u8], _width: u32, _height: u32) {}
+    }
+
+    pub struct SystemTray;
+
+    impl SystemTray {
+        pub fn spawn(_tooltip: &str) -> Result<Self, String> {
+            Err("System tray is only supported on Windows".into())
+        }
+
+        pub fn try_recv(&self) -> Option<crate::TrayAction> {
+            None
+        }
     }
 }
 

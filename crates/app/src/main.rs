@@ -10,7 +10,7 @@ use community::{
 };
 use desktop::{
     enumerate_monitors, virtual_screen, Autostart, DesktopCanvasWindow, EmbedMode, MouseTracker,
-    PerfMonitor, ScreenSaverArgs, SystemStats, VisibilityWatcher,
+    PerfMonitor, ScreenSaverArgs, SystemStats, SystemTray, TrayAction, VisibilityWatcher,
 };
 use eframe::egui;
 use haemocore::{
@@ -294,8 +294,9 @@ fn main() -> eframe::Result<()> {
     }
 
     let is_screensaver = args.screensaver;
+    let start_in_tray = args.tray;
     let mut app_settings = AppSettings::load();
-    let autostart_desktop = args.wallpaper.is_some();
+    let autostart_desktop = args.wallpaper.is_some() || start_in_tray;
     if let Some(id) = args.wallpaper {
         if find_wallpaper(&id).is_some() {
             app_settings.wallpaper = id;
@@ -315,7 +316,8 @@ fn main() -> eframe::Result<()> {
             viewport: egui::ViewportBuilder::default()
                 .with_title("HaemoASCII — Native Rust ASCII Live Wallpaper")
                 .with_inner_size([1320.0, 840.0])
-                .with_min_inner_size([980.0, 640.0]),
+                .with_min_inner_size([980.0, 640.0])
+                .with_visible(!start_in_tray),
             ..Default::default()
         }
     };
@@ -330,6 +332,7 @@ fn main() -> eframe::Result<()> {
                 app_settings,
                 is_screensaver,
                 autostart_desktop,
+                start_in_tray,
             )))
         }),
     )
@@ -503,6 +506,9 @@ struct HaemoApp {
     autostart_enabled: bool,
     last_fps_ms: f32,
     desktop_host: Option<DesktopHostHandle>,
+    tray: Option<SystemTray>,
+    hidden_in_tray: bool,
+    allow_exit: bool,
 }
 
 impl HaemoApp {
@@ -511,11 +517,17 @@ impl HaemoApp {
         settings: AppSettings,
         is_screensaver: bool,
         autostart_desktop: bool,
+        start_in_tray: bool,
     ) -> Self {
         let mut engine = SceneEngine::new(&settings.wallpaper);
         engine.layout = settings.layout.clone();
         let pet = PetOverlay::new(settings.pet);
         let autostart_enabled = Autostart::is_enabled();
+        let tray = if is_screensaver {
+            None
+        } else {
+            SystemTray::spawn("HaemoASCII").ok()
+        };
         let mut app = Self {
             settings,
             tab: NavTab::Library,
@@ -556,6 +568,9 @@ impl HaemoApp {
             autostart_enabled,
             last_fps_ms: 0.0,
             desktop_host: None,
+            tray,
+            hidden_in_tray: start_in_tray,
+            allow_exit: false,
         };
         if autostart_desktop && !is_screensaver {
             app.apply_to_desktop();
@@ -967,6 +982,17 @@ impl HaemoApp {
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Quit App").small())
+                            .min_size(egui::vec2(ui.available_width(), 24.0)),
+                    )
+                    .clicked()
+                {
+                    self.allow_exit = true;
+                    self.stop_desktop();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 ui.label(
                     egui::RichText::new(format!("Frame: {:.2} ms", self.last_fps_ms))
                         .small()
@@ -1803,12 +1829,61 @@ impl HaemoApp {
 
 impl eframe::App for HaemoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept window close button -> minimize/hide to system tray instead of exiting.
+        if !self.is_screensaver
+            && !self.allow_exit
+            && ctx.input(|i| i.viewport().close_requested())
+            && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_in_tray = true;
+        }
+
+        // Poll native Windows system tray icon / context menu actions.
+        let mut pending_actions = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Some(action) = tray.try_recv() {
+                pending_actions.push(action);
+            }
+        }
+        for action in pending_actions {
+            match action {
+                TrayAction::OpenGallery => {
+                    self.hidden_in_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::TogglePause => {
+                    self.settings.paused = !self.settings.paused;
+                    self.sync_desktop_if_running();
+                }
+                TrayAction::NextWallpaper => {
+                    self.step_playlist(1);
+                }
+                TrayAction::Exit => {
+                    self.allow_exit = true;
+                    self.stop_desktop();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+        }
+
+        self.poll_live_data();
+
+        // While hidden in tray, skip UI preview rendering so idle CPU stays near 0%.
+        if self.hidden_in_tray {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
+
         self.thumb_budget_remaining = 6;
         if !self.settings.paused && self.hovered_card.is_some() {
             self.hover_anim_time +=
                 ctx.input(|i| i.stable_dt.clamp(0.0, 0.05)) * self.settings.speed;
         }
-        self.poll_live_data();
         self.update_preview_frame(ctx);
 
         if self.is_screensaver {

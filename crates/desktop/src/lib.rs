@@ -312,11 +312,20 @@ impl VisibilityState {
     }
 }
 
+/// Action triggered by the Windows system tray icon or context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    OpenGallery,
+    TogglePause,
+    NextWallpaper,
+    Exit,
+}
+
 /// Re-exports of platform implementations (Win32 on Windows, stubs elsewhere).
 pub use win::{
     enumerate_monitors, refresh_system_wallpaper, set_dwm_dark_titlebar, virtual_screen, Autostart,
     DesktopCanvasWindow, DesktopEmbedder, HotkeyManager, MouseTracker, PerfMonitor, SingleInstance,
-    SystemStats, VisibilityWatcher,
+    SystemStats, SystemTray, VisibilityWatcher,
 };
 
 #[allow(dead_code)]
