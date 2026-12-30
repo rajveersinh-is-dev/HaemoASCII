@@ -1,5 +1,6 @@
 use crate::catalog::{find_wallpaper, id_hash, SceneKind};
 use crate::font::{big_text_width, draw_big_text, BIG_TEXT_HEIGHT};
+use crate::games::{GameInput, GamesState};
 use crate::grid::CellGrid;
 use crate::tiles::{render_layout, TileBox};
 use chrono::{Datelike, Local, Timelike};
@@ -24,6 +25,9 @@ pub struct SceneEngine {
     pub time: f32,
     pub layout: LayoutDoc,
     pub photo: Option<PhotoBuffer>,
+    pub game_input: GameInput,
+    pub games: GamesState,
+    game_dt_accum: f32,
     last_tile_boxes: Vec<TileBox>,
     // Internal simulation states
     life_cols: usize,
@@ -31,12 +35,6 @@ pub struct SceneEngine {
     life_cells: Vec<u8>,
     life_next: Vec<u8>,
     life_accum: f32,
-    // Snake game state
-    snake_body: Vec<(isize, isize)>,
-    snake_food: (isize, isize),
-    snake_dir: (isize, isize),
-    snake_accum: f32,
-    snake_score: usize,
     // Reusable scratch buffer for 3D torus z-buffering (zero per-frame alloc)
     torus_zbuf: Vec<f32>,
 }
@@ -57,17 +55,15 @@ impl SceneEngine {
             time: 0.0,
             layout: LayoutDoc::default_layout(),
             photo: None,
+            game_input: GameInput::default(),
+            games: GamesState::new(),
+            game_dt_accum: 0.0,
             last_tile_boxes: Vec::new(),
             life_cols: 0,
             life_rows: 0,
             life_cells: Vec::new(),
             life_next: Vec::new(),
             life_accum: 0.0,
-            snake_body: Vec::new(),
-            snake_food: (12, 8),
-            snake_dir: (1, 0),
-            snake_accum: 0.0,
-            snake_score: 0,
             torus_zbuf: Vec::new(),
         };
         engine.set_wallpaper(wallpaper_id);
@@ -93,7 +89,10 @@ impl SceneEngine {
             .map(|m| m.scene_kind)
             .unwrap_or(SceneKind::Plasma);
         self.life_cells.clear();
-        self.snake_body.clear();
+    }
+
+    pub fn set_game_input(&mut self, input: GameInput) {
+        self.game_input = input;
     }
 
     pub fn set_layout(&mut self, layout: LayoutDoc) {
@@ -104,7 +103,7 @@ impl SceneEngine {
         let dt = dt.clamp(0.0, 0.25) * self.speed.clamp(0.1, 4.0);
         self.time += dt;
         self.life_accum += dt;
-        self.snake_accum += dt;
+        self.game_dt_accum = (self.game_dt_accum + dt).min(0.1);
     }
 
     /// Render the active wallpaper into `grid`.
@@ -183,11 +182,15 @@ impl SceneEngine {
             SceneKind::Benchmark => render_benchmark(grid, t, live),
             SceneKind::Drawing => render_drawing(grid, &self.wallpaper_id, t, s, mouse),
             SceneKind::AudioViz => render_audio_viz(grid, live, t, mouse),
-            SceneKind::GameSnake => self.render_game_snake(grid, mouse),
-            SceneKind::GameBlocks => render_game_blocks(grid, t, s, mouse),
-            SceneKind::GameTower => render_game_tower(grid, t, s, mouse),
-            SceneKind::GameMaze => render_game_maze(grid, t, s, mouse),
-            SceneKind::GameStarfighter => render_game_starfighter(grid, t, s, mouse),
+            SceneKind::GameSnake
+            | SceneKind::GameBlocks
+            | SceneKind::GameTower
+            | SceneKind::GameMaze
+            | SceneKind::GameStarfighter => {
+                let dt = std::mem::take(&mut self.game_dt_accum);
+                self.games
+                    .step_and_render(kind, grid, dt, s, self.game_input, mouse);
+            }
             SceneKind::Festive => render_festive(grid, &self.wallpaper_id, t, s, mouse),
             SceneKind::CozyScene => render_cozy(grid, &self.wallpaper_id, t, s),
         }
@@ -285,98 +288,6 @@ impl SceneEngine {
                     grid.set(x, y, ch, gradient(&pal, frac));
                 }
             }
-        }
-    }
-
-    fn render_game_snake(&mut self, grid: &mut CellGrid, mouse: &MouseState) {
-        let cols = grid.cols.max(16);
-        let rows = grid.rows.max(10);
-        if self.snake_body.is_empty() {
-            let cx = cols as isize / 2;
-            let cy = rows as isize / 2;
-            self.snake_body = vec![(cx, cy), (cx - 1, cy), (cx - 2, cy), (cx - 3, cy)];
-            self.snake_food = ((cols * 3 / 4) as isize, (rows / 3) as isize);
-            self.snake_dir = (1, 0);
-            self.snake_score = 0;
-        }
-
-        if self.snake_accum >= 0.085 {
-            self.snake_accum = 0.0;
-            let head = self.snake_body[0];
-            let target = if mouse.inside {
-                (
-                    (mouse.x * cols as f32).clamp(2.0, (cols - 3) as f32) as isize,
-                    (mouse.y * rows as f32).clamp(2.0, (rows - 3) as f32) as isize,
-                )
-            } else {
-                self.snake_food
-            };
-
-            let dx = target.0 - head.0;
-            let dy = target.1 - head.1;
-            let preferred = if dx.abs() >= dy.abs() {
-                (dx.signum().max(-1), 0)
-            } else {
-                (0, dy.signum().max(-1))
-            };
-            if preferred != (0, 0) && preferred != (-self.snake_dir.0, -self.snake_dir.1) {
-                self.snake_dir = preferred;
-            }
-
-            let mut nx = head.0 + self.snake_dir.0;
-            let mut ny = head.1 + self.snake_dir.1;
-            if nx <= 1 {
-                nx = cols as isize - 2;
-            }
-            if nx >= cols as isize - 1 {
-                nx = 2;
-            }
-            if ny <= 1 {
-                ny = rows as isize - 2;
-            }
-            if ny >= rows as isize - 1 {
-                ny = 2;
-            }
-
-            self.snake_body.insert(0, (nx, ny));
-            if (nx - self.snake_food.0).abs() <= 1 && (ny - self.snake_food.1).abs() <= 1 {
-                self.snake_score += 10;
-                let mut rng = Rng::new(self.seed.wrapping_add(self.snake_score as u32 * 97 + 13));
-                self.snake_food = (
-                    rng.range_usize(3, cols.saturating_sub(3).max(4)) as isize,
-                    rng.range_usize(3, rows.saturating_sub(3).max(4)) as isize,
-                );
-                if self.snake_body.len() > 28 {
-                    self.snake_body.pop();
-                }
-            } else {
-                self.snake_body.pop();
-            }
-        }
-
-        grid.clear(Rgb::new(5, 12, 9));
-        grid.draw_box(0, 0, cols, rows, "round", Rgb::new(40, 140, 90), None);
-        grid.put_str(
-            2,
-            0,
-            &format!(" SNAKE  SCORE: {} ", self.snake_score),
-            Rgb::new(140, 255, 175),
-        );
-        grid.set_i(
-            self.snake_food.0,
-            self.snake_food.1,
-            b'@',
-            Rgb::new(255, 95, 110),
-        );
-        for (idx, &(sx, sy)) in self.snake_body.iter().enumerate() {
-            let frac = 1.0 - (idx as f32 / self.snake_body.len().max(1) as f32);
-            let ch = if idx == 0 { b'O' } else { b'#' };
-            grid.set_i(
-                sx,
-                sy,
-                ch,
-                Rgb::new(40, 180, 95).lerp(Rgb::new(180, 255, 150), frac),
-            );
         }
     }
 }
@@ -4113,103 +4024,6 @@ fn render_audio_viz(grid: &mut CellGrid, live: &LiveData, t: f32, _mouse: &Mouse
                 grid.set(i * col_w + dx, y, if r + 1 == h { b'=' } else { b'#' }, c);
             }
         }
-    }
-}
-
-fn render_game_blocks(grid: &mut CellGrid, t: f32, seed: u32, mouse: &MouseState) {
-    grid.clear(Rgb::new(6, 6, 16));
-    let cols = grid.cols;
-    let rows = grid.rows;
-    grid.draw_box(0, 0, cols, rows, "round", Rgb::new(115, 160, 255), None);
-    let palette = [
-        Rgb::new(80, 225, 255),
-        Rgb::new(255, 95, 195),
-        Rgb::new(255, 215, 85),
-        Rgb::new(95, 255, 145),
-    ];
-    for i in 0..8 {
-        let fx = if i == 0 && mouse.inside {
-            (mouse.x * cols as f32) as usize
-        } else {
-            2 + (hash2(i, 4, seed) * cols.saturating_sub(8) as f32) as usize
-        };
-        let fy = ((t * (4.0 + i as f32 * 0.6) + i as f32 * 5.0) as usize)
-            % rows.saturating_sub(3).max(1)
-            + 1;
-        grid.fill_rect(fx, fy, 4, 2, b'#', palette[i as usize % palette.len()]);
-    }
-}
-
-fn render_game_tower(grid: &mut CellGrid, t: f32, _seed: u32, mouse: &MouseState) {
-    grid.clear(Rgb::new(8, 6, 14));
-    let cols = grid.cols;
-    let rows = grid.rows;
-    let stack = 8usize;
-    let base_w = (cols / 3).max(8);
-    let cx = cols / 2;
-    for i in 0..stack {
-        let w = base_w.saturating_sub(i);
-        let y = rows.saturating_sub(2 + i * 2);
-        let col = Rgb::new(255, 120, 85).lerp(Rgb::new(95, 225, 255), i as f32 / stack as f32);
-        grid.fill_rect(cx.saturating_sub(w / 2), y, w.max(2), 1, b'#', col);
-    }
-    let swing = if mouse.inside {
-        (mouse.x * cols.saturating_sub(8) as f32) as usize
-    } else {
-        (cx as f32 + (t * 2.4).sin() * (cols as f32 * 0.25)) as usize
-    };
-    grid.fill_rect(
-        swing.saturating_sub(3),
-        rows.saturating_sub(2 + stack * 2),
-        7,
-        1,
-        b'=',
-        Rgb::WHITE,
-    );
-}
-
-fn render_game_maze(grid: &mut CellGrid, t: f32, seed: u32, _mouse: &MouseState) {
-    grid.clear(Rgb::new(4, 9, 14));
-    let cols = grid.cols;
-    let rows = grid.rows;
-    for y in (0..rows).step_by(2) {
-        for x in (0..cols).step_by(4) {
-            if hash2(x as i32, y as i32, seed) > 0.45 {
-                grid.put_str(x, y, "+---", Rgb::new(50, 120, 165));
-            } else {
-                grid.set(x, y, b'|', Rgb::new(50, 120, 165));
-            }
-        }
-    }
-    let px = ((t * 6.0) as usize) % cols.max(1);
-    let py = ((t * 3.0) as usize) % rows.max(1);
-    grid.set(px, py, b'@', Rgb::new(255, 235, 95));
-}
-
-fn render_game_starfighter(grid: &mut CellGrid, t: f32, seed: u32, mouse: &MouseState) {
-    grid.clear(Rgb::new(3, 5, 14));
-    let cols = grid.cols;
-    let rows = grid.rows;
-    let ship_x = if mouse.inside {
-        (mouse.x * cols as f32) as usize
-    } else {
-        ((cols as f32 * 0.5) + (t * 1.8).sin() * cols as f32 * 0.35) as usize
-    };
-    let ship_y = rows.saturating_sub(3);
-    grid.put_str(
-        ship_x.saturating_sub(1),
-        ship_y,
-        "/A\\",
-        Rgb::new(115, 240, 255),
-    );
-    // Laser pulse
-    let ly = ((ship_y as f32 - (t * 28.0) % rows.max(1) as f32).max(0.0)) as usize;
-    grid.set(ship_x, ly, b'|', Rgb::new(255, 235, 95));
-    // Asteroids
-    for i in 0..16 {
-        let ax = (hash2(i, 1, seed) * cols as f32) as usize;
-        let ay = ((t * (4.0 + hash2(i, 2, seed) * 6.0) + i as f32 * 3.0) as usize) % rows.max(1);
-        grid.set(ax, ay, b'O', Rgb::new(255, 120, 95));
     }
 }
 

@@ -29,7 +29,17 @@ pub fn render_layout(
     mouse: &MouseState,
 ) -> Vec<TileBox> {
     render_bg(grid, &layout.bg, time, mouse);
+    render_tiles_overlay(grid, layout, time, live)
+}
 
+/// Render all tiles from `layout` transparently on top of whatever wallpaper is already
+/// drawn in `grid` (without clearing or overwriting the scene background).
+pub fn render_tiles_overlay(
+    grid: &mut CellGrid,
+    layout: &LayoutDoc,
+    time: f32,
+    live: &LiveData,
+) -> Vec<TileBox> {
     let mut boxes = Vec::with_capacity(layout.tiles.len());
     for tile in &layout.tiles {
         let b = render_tile(grid, tile, time, live);

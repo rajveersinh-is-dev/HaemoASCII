@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use ascii_engine::{
-    find_wallpaper, render_layout, Category, CellGrid, PetOverlay, SceneEngine, TileBox,
-    ALL_WALLPAPERS,
+    find_wallpaper, render_layout, render_tiles_overlay, Category, CellGrid, GameInput, PetOverlay,
+    SceneEngine, TileBox, ALL_WALLPAPERS,
 };
 use community::{
     check_latest_release, parse_community_index, CommunityIndex, UpdateInfo,
@@ -52,6 +52,8 @@ struct DesktopConfig {
     pause_on_battery: bool,
     embed_mode: EmbedMode,
     span: bool,
+    overlay_widgets: bool,
+    style_variant: String,
     layout: LayoutDoc,
     live: LiveData,
 }
@@ -169,15 +171,25 @@ impl DesktopHostHandle {
                     last_frame = Instant::now();
                     engine.time += dt;
 
-                    let cols = (140.0 * (14.0 / cfg.font_size.clamp(8.0, 32.0))).round() as usize;
-                    let rows = (48.0 * (14.0 / cfg.font_size.clamp(8.0, 32.0))).round() as usize;
-                    grid.resize(cols.clamp(64, 200), rows.clamp(24, 80));
+                    let style_mul = match cfg.style_variant.as_str() {
+                        "detailed" => 1.25_f32,
+                        "minimal" => 0.78_f32,
+                        _ => 1.0_f32,
+                    };
+                    let cols = (140.0 * style_mul * (14.0 / cfg.font_size.clamp(8.0, 32.0))).round()
+                        as usize;
+                    let rows = (48.0 * style_mul * (14.0 / cfg.font_size.clamp(8.0, 32.0))).round()
+                        as usize;
+                    grid.resize(cols.clamp(64, 220), rows.clamp(24, 88));
 
                     let mouse = mouse_tracker.poll(target, canvas.hwnd(), dt);
                     if cfg.wallpaper == "kacheln" {
                         render_layout(&mut grid, &engine.layout, engine.time, &cfg.live, &mouse);
                     } else {
                         engine.render(&mut grid, &cfg.live, &mouse);
+                        if cfg.overlay_widgets {
+                            render_tiles_overlay(&mut grid, &engine.layout, engine.time, &cfg.live);
+                        }
                     }
 
                     if cfg.pet != PetKind::None {
@@ -644,6 +656,8 @@ impl HaemoApp {
             pause_on_battery: self.settings.pause_on_battery,
             embed_mode: EmbedMode::from_str_id(&self.settings.embed_mode),
             span: self.settings.span,
+            overlay_widgets: self.settings.overlay_widgets,
+            style_variant: self.settings.style_variant.clone(),
             layout: self.engine.layout.clone(),
             live: self.live.clone(),
         }
@@ -731,7 +745,10 @@ impl HaemoApp {
                 elapsed_sec: self.pomodoro.elapsed_sec,
             };
             self.last_stats_poll = Instant::now();
-            if self.settings.wallpaper == "kacheln" || self.settings.wallpaper == "musik" {
+            if self.settings.overlay_widgets
+                || self.settings.wallpaper == "kacheln"
+                || self.settings.wallpaper == "musik"
+            {
                 self.sync_desktop_if_running();
             }
         }
@@ -755,9 +772,27 @@ impl HaemoApp {
         let t0 = Instant::now();
 
         self.engine.time += dt;
-        let cols = (112.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
-        let rows = (38.0 * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
-        self.grid.resize(cols.clamp(56, 176), rows.clamp(22, 68));
+        let style_mul = match self.settings.style_variant.as_str() {
+            "detailed" => 1.25_f32,
+            "minimal" => 0.78_f32,
+            _ => 1.0_f32,
+        };
+        let cols = (112.0 * style_mul * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round()
+            as usize;
+        let rows =
+            (38.0 * style_mul * (16.0 / self.settings.font_size.clamp(8.0, 32.0))).round() as usize;
+        self.grid.resize(cols.clamp(56, 200), rows.clamp(22, 76));
+
+        // Feed live keyboard controls into built-in arcade games.
+        let game_input = ctx.input(|i| GameInput {
+            left: i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A),
+            right: i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D),
+            up: i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W),
+            down: i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S),
+            action: i.key_down(egui::Key::Space),
+            restart: i.key_down(egui::Key::R),
+        });
+        self.engine.set_game_input(game_input);
 
         if let Some(photo) = &self.photo_wallpaper {
             photo.render_into(
@@ -769,7 +804,15 @@ impl HaemoApp {
                 },
                 self.engine.time,
             );
-        } else if self.tab == NavTab::Editor || self.settings.wallpaper == "kacheln" {
+            if self.settings.overlay_widgets || self.tab == NavTab::Editor {
+                self.tile_boxes = render_tiles_overlay(
+                    &mut self.grid,
+                    &self.engine.layout,
+                    self.engine.time,
+                    &self.live,
+                );
+            }
+        } else if self.settings.wallpaper == "kacheln" {
             self.tile_boxes = render_layout(
                 &mut self.grid,
                 &self.engine.layout,
@@ -779,6 +822,14 @@ impl HaemoApp {
             );
         } else {
             self.engine.render(&mut self.grid, &self.live, &self.mouse);
+            if self.settings.overlay_widgets || self.tab == NavTab::Editor {
+                self.tile_boxes = render_tiles_overlay(
+                    &mut self.grid,
+                    &self.engine.layout,
+                    self.engine.time,
+                    &self.live,
+                );
+            }
         }
 
         if self.settings.pet != PetKind::None {
@@ -1281,6 +1332,42 @@ impl HaemoApp {
                             }
                         });
 
+                        ui.horizontal(|ui| {
+                            ui.label("Style:");
+                            for (id, label) in [
+                                ("detailed", "Detailed"),
+                                ("standard", "Standard"),
+                                ("minimal", "Minimal"),
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.style_variant,
+                                        id.into(),
+                                        label,
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .checkbox(&mut self.settings.overlay_widgets, "Widgets Overlay")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+
+                        if meta.is_some_and(|m| m.is_game) {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Game controls: Arrows/WASD move • Space action/drop/fire • R restart",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(108, 225, 165)),
+                            );
+                        }
+
                         if changed {
                             self.sync_desktop_if_running();
                             let _ = self.settings.save();
@@ -1605,6 +1692,16 @@ impl HaemoApp {
             self.sync_desktop_if_running();
         }
         ui.horizontal(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.settings.overlay_widgets,
+                    "Show widgets on ANY wallpaper",
+                )
+                .changed()
+            {
+                self.sync_desktop_if_running();
+                let _ = self.settings.save();
+            }
             if ui.button("Save Layout").clicked() {
                 self.save_settings();
             }

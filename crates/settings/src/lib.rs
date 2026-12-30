@@ -288,6 +288,8 @@ pub struct AppSettings {
     pub user_network: bool,
     pub check_updates: bool,
     pub skipped_version: String,
+    pub overlay_widgets: bool,
+    pub style_variant: String,
     pub wallpaper_values: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     pub layout: LayoutDoc,
 }
@@ -319,6 +321,8 @@ impl Default for AppSettings {
             user_network: false,
             check_updates: true,
             skipped_version: String::new(),
+            overlay_widgets: false,
+            style_variant: "detailed".into(),
             wallpaper_values: BTreeMap::new(),
             layout: LayoutDoc::default_layout(),
         }

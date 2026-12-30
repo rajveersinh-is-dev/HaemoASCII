@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod font;
+pub mod games;
 pub mod grid;
 pub mod pets;
 pub mod scenes;
@@ -13,10 +14,11 @@ pub use font::{
     big_text_width, draw_big_text, glyph_5x7, GlyphAtlas, ATLAS_COLS, ATLAS_ROWS, BIG_TEXT_HEIGHT,
     FIRST_ASCII, GLYPH_COUNT, GLYPH_H, GLYPH_W, LAST_ASCII,
 };
+pub use games::{GameInput, GamesState};
 pub use grid::{unicode_to_ascii, CellGrid};
 pub use pets::PetOverlay;
 pub use scenes::{PhotoBuffer, SceneEngine};
-pub use tiles::{render_bg, render_layout, TileBox};
+pub use tiles::{render_bg, render_layout, render_tiles_overlay, TileBox};
 
 #[cfg(test)]
 mod tests {
