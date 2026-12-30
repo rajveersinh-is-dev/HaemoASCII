@@ -290,7 +290,28 @@ fn apply_modern_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+fn install_crash_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("HaemoASCII");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("crash.log");
+        let msg = format!(
+            "[{}] HaemoASCII v{} panic: {info}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_crash_logger();
     let args = ScreenSaverArgs::parse_env();
 
     if args.preview_hwnd.is_some() {
@@ -339,12 +360,15 @@ fn main() -> eframe::Result<()> {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create) = wgpu_options.wgpu_setup {
         create.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        create.instance_descriptor.backends = eframe::wgpu::Backends::DX12
+            | eframe::wgpu::Backends::GL
+            | eframe::wgpu::Backends::VULKAN;
         create.device_descriptor = Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
             label: Some("HaemoASCII LowMem Device"),
             required_features: eframe::wgpu::Features::empty(),
             required_limits: adapter
                 .limits()
-                .using_resolution(eframe::wgpu::Limits::downlevel_defaults()),
+                .using_resolution(eframe::wgpu::Limits::downlevel_webgl2_defaults()),
             memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
         });
     }

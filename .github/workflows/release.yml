@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build standalone static-CRT haemoascii.exe (MSVC)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --bin haemoascii
+
+      - name: Verify zero external VC++ / MinGW runtime DLL dependencies
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\haemoascii.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $install = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem "$install\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1 -ExpandProperty FullName
+          $deps = & $dumpbin /dependents $exe
+          Write-Host ($deps -join "`n")
+          if ($deps -match "VCRUNTIME140|MSVCP140|ucrtbase|libgcc|libwinpthread|libstdc\+\+") {
+            throw "Unexpected non-static runtime DLL dependency detected!"
+          }
+
+      - name: Smoke-test standalone executable (--benchmark --quick)
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\haemoascii.exe"
+          & $exe --benchmark --quick | Out-Host
+          & $exe --render-preview polarlicht smoke.png | Out-Host
+          if (!(Test-Path smoke.png)) { throw "smoke.png was not generated" }
+          Remove-Item smoke.png -Force
+
+      - name: Package direct .exe and SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          $src = "target\x86_64-pc-windows-msvc\release\haemoascii.exe"
+          Copy-Item $src "release_out\haemoascii.exe"
+          $hash = (Get-FileHash "release_out\haemoascii.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  haemoascii.exe" | Set-Content "release_out\haemoascii.exe.sha256"
+          Write-Host "Standalone haemoascii.exe SHA-256: $hash"
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_out/haemoascii.exe
+            release_out/haemoascii.exe.sha256
+          generate_release_notes: true
+          name: "HaemoASCII ${{ github.ref_name }}"
