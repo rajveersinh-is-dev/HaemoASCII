@@ -319,10 +319,17 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let app_icon = std::sync::Arc::new(egui::IconData {
+        rgba: haemocore::app_icon_rgba(64),
+        width: 64,
+        height: 64,
+    });
+
     let native_options = if is_screensaver {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("HaemoASCII Screensaver")
+                .with_icon(app_icon)
                 .with_fullscreen(true)
                 .with_decorations(false),
             ..Default::default()
@@ -331,6 +338,7 @@ fn main() -> eframe::Result<()> {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("HaemoASCII — Native Rust ASCII Live Wallpaper")
+                .with_icon(app_icon)
                 .with_inner_size([1320.0, 840.0])
                 .with_min_inner_size([980.0, 640.0])
                 .with_visible(!start_in_tray),

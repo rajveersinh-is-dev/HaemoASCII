@@ -20,9 +20,9 @@ mod imp {
         DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetDC, GetMonitorInfoW, MapWindowPoints, ReleaseDC, StretchDIBits,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW,
-        SRCCOPY,
+        CreateBitmap, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, MapWindowPoints,
+        ReleaseDC, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+        HMONITOR, MONITORINFOEXW, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -41,17 +41,18 @@ mod imp {
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
-        IsWindowVisible, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SendMessageTimeoutW, SetForegroundWindow, SetParent, SetWindowPos, SystemParametersInfoW,
-        TrackPopupMenu, TranslateMessage, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_BOTTOM,
-        HWND_MESSAGE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SMTO_NORMAL,
-        SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOZORDER,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+        FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+        GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LoadIconW, PeekMessageW, PostMessageW,
+        PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
+        SetWindowPos, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, WindowFromPoint,
+        GA_ROOT, GWL_EXSTYLE, HICON, HWND_BOTTOM, HWND_MESSAGE, ICONINFO, IDI_APPLICATION,
+        MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+        SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOZORDER, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     const WM_SPAWN_WORKER: u32 = 0x052C;
@@ -1032,6 +1033,59 @@ mod imp {
         }
     }
 
+    fn create_brand_hicon(size: u32) -> Option<HICON> {
+        let rgba = haemocore::app_icon_rgba(size);
+        let mut bgra = vec![0u8; rgba.len()];
+        for (dst, src) in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0.iter())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let mask = vec![0u8; ((size * size) / 8) as usize];
+        // SAFETY: `bgra` and `mask` match `size x size` bitmaps; temporary GDI bitmaps are
+        // deleted immediately after `CreateIconIndirect` copies them.
+        unsafe {
+            let color_bmp = CreateBitmap(
+                size as i32,
+                size as i32,
+                1,
+                32,
+                Some(bgra.as_ptr() as *const _),
+            );
+            if color_bmp.is_invalid() {
+                return None;
+            }
+            let mask_bmp = CreateBitmap(
+                size as i32,
+                size as i32,
+                1,
+                1,
+                Some(mask.as_ptr() as *const _),
+            );
+            if mask_bmp.is_invalid() {
+                let _ = DeleteObject(color_bmp.into());
+                return None;
+            }
+            let info = ICONINFO {
+                fIcon: BOOL(1),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
+            let icon = CreateIconIndirect(&info).ok();
+            let _ = DeleteObject(color_bmp.into());
+            let _ = DeleteObject(mask_bmp.into());
+            icon
+        }
+    }
+
     const WM_TRAY_ICON: u32 = WM_APP + 17;
     const TRAY_ICON_ID: u32 = 1;
     const MENU_OPEN: usize = 1001;
@@ -1216,14 +1270,17 @@ mod imp {
                     }
                 };
 
+                let custom_icon = create_brand_hicon(32);
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                     hWnd: hwnd,
                     uID: TRAY_ICON_ID,
                     uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                     uCallbackMessage: WM_TRAY_ICON,
-                    // SAFETY: Loads the standard system application icon (`IDI_APPLICATION`).
-                    hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+                    // SAFETY: Uses custom ARGB brand HICON, falling back to `IDI_APPLICATION`.
+                    hIcon: custom_icon.unwrap_or_else(|| {
+                        unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+                    }),
                     ..Default::default()
                 };
                 let tip_u16 = to_wide(&tip);
@@ -1233,9 +1290,12 @@ mod imp {
                 // SAFETY: `nid` is fully initialized with valid `hWnd` and `cbSize`.
                 let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
                 if !added {
-                    // SAFETY: Cleanup owned window on failure.
+                    // SAFETY: Cleanup owned window and custom HICON on failure.
                     unsafe {
                         let _ = DestroyWindow(hwnd);
+                        if let Some(ic) = custom_icon {
+                            let _ = DestroyIcon(ic);
+                        }
                     }
                     let _ = hwnd_tx.send(Err("Shell_NotifyIconW(NIM_ADD) failed".into()));
                     return;
@@ -1251,6 +1311,9 @@ mod imp {
                         DispatchMessageW(&msg);
                     }
                     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                    if let Some(ic) = custom_icon {
+                        let _ = DestroyIcon(ic);
+                    }
                 }
             });
 

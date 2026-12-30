@@ -129,6 +129,95 @@ impl PetKind {
     }
 }
 
+/// Generate a crisp square RGBA brand icon for HaemoASCII (obsidian rounded square,
+/// glowing `#ff5c5c` coral border, and stylized terminal `H//` glyph).
+/// Used by both the window/taskbar icon and the Win32 system tray icon.
+pub fn app_icon_rgba(size: u32) -> Vec<u8> {
+    let s = size.max(16) as usize;
+    let mut out = vec![0u8; s * s * 4];
+    let sf = s as f32;
+    let radius = sf * 0.22;
+
+    // 7x7 stylized "H" + accent terminal bar in center
+    const GLYPH: [&[u8]; 7] = [
+        b"#...#.#", b"#...#..", b"#...#.#", b"#####..", b"#...#.#", b"#...#..", b"#...#.#",
+    ];
+
+    for y in 0..s {
+        for x in 0..s {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            // Signed distance to rounded square inset by 0.5px
+            let half = sf * 0.5 - 0.5;
+            let dx = (fx - sf * 0.5).abs() - (half - radius);
+            let dy = (fy - sf * 0.5).abs() - (half - radius);
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+            let inside = dx.max(dy).min(0.0);
+            let sdf = outside + inside - radius;
+
+            let alpha = (0.5 - sdf).clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+
+            // Deep obsidian radial background
+            let nx = (fx / sf) - 0.5;
+            let ny = (fy / sf) - 0.5;
+            let d = (nx * nx + ny * ny).sqrt();
+            let mut r = (24.0 - d * 18.0).clamp(11.0, 28.0);
+            let mut g = (27.0 - d * 20.0).clamp(12.0, 32.0);
+            let mut b = (39.0 - d * 24.0).clamp(18.0, 46.0);
+
+            // Subtle coral-red glowing inner border
+            if sdf > -sf * 0.095 && sdf <= 0.0 {
+                let edge_t = ((sdf + sf * 0.095) / (sf * 0.095)).clamp(0.0, 1.0);
+                let border_mix = if sdf > -sf * 0.06 {
+                    0.92
+                } else {
+                    edge_t * 0.28
+                };
+                r = r * (1.0 - border_mix) + 255.0 * border_mix;
+                g = g * (1.0 - border_mix) + 92.0 * border_mix;
+                b = b * (1.0 - border_mix) + 92.0 * border_mix;
+            }
+
+            // Stylized ASCII "H:" emblem centered inside the badge
+            let pad = sf * 0.22;
+            let gw = sf - pad * 2.0;
+            let ux = (fx - pad) / gw;
+            let uy = (fy - pad) / gw;
+            if (0.0..1.0).contains(&ux) && (0.0..1.0).contains(&uy) {
+                let gx = ((ux * 7.0).floor() as usize).min(6);
+                let gy = ((uy * 7.0).floor() as usize).min(6);
+                let cell_x = (ux * 7.0).fract();
+                let cell_y = (uy * 7.0).fract();
+                let in_cell = cell_x > 0.12 && cell_x < 0.88 && cell_y > 0.12 && cell_y < 0.88;
+                if GLYPH[gy][gx] == b'#' && in_cell {
+                    if gx <= 4 {
+                        // Crisp bright coral-white "H"
+                        r = 255.0;
+                        g = 110.0 + (1.0 - uy) * 95.0;
+                        b = 110.0 + (1.0 - uy) * 95.0;
+                    } else {
+                        // Mint-cyan cursor/dot column
+                        r = 95.0;
+                        g = 238.0;
+                        b = 185.0;
+                    }
+                }
+            }
+
+            let off = (y * s + x) * 4;
+            out[off] = r.clamp(0.0, 255.0) as u8;
+            out[off + 1] = g.clamp(0.0, 255.0) as u8;
+            out[off + 2] = b.clamp(0.0, 255.0) as u8;
+            out[off + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
