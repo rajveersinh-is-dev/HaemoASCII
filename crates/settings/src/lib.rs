@@ -272,6 +272,7 @@ pub struct AppSettings {
     pub language: String,
     pub app_theme: String,
     pub fps_profile: String,
+    pub custom_fps: u32,
     pub color_theme: ColorTheme,
     pub char_look: CharLook,
     pub post_effects: PostEffects,
@@ -306,6 +307,7 @@ impl Default for AppSettings {
             language: "en".into(),
             app_theme: "dark".into(),
             fps_profile: "balanced".into(),
+            custom_fps: 45,
             color_theme: ColorTheme::Original,
             char_look: CharLook::Ascii,
             post_effects: PostEffects::default(),
@@ -369,9 +371,13 @@ impl AppSettings {
         Ok(())
     }
 
-    /// Target FPS derived from `fps_profile`.
+    /// Target FPS derived from `fps_profile` (or `custom_fps` when set to `"custom"`).
     pub fn target_fps(&self) -> u32 {
-        fps_for_profile(&self.fps_profile)
+        if self.fps_profile.eq_ignore_ascii_case("custom") {
+            self.custom_fps.clamp(1, 144)
+        } else {
+            fps_for_profile(&self.fps_profile)
+        }
     }
 
     /// Enable or disable playlist mode. Enabling playlist disables Day/Night.

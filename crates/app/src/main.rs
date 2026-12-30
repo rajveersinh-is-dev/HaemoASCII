@@ -16,7 +16,7 @@ use desktop::{
 use eframe::egui;
 use haemocore::{
     tr, CharLook, ColorTheme, Lang, LayoutDoc, LayoutEnvelope, LiveData, MouseState, PetKind,
-    PomodoroSnapshot, PostEffects, TileSpec, TileType, UiKey,
+    PomodoroSnapshot, PostEffects, Rgb, TileSpec, TileType, UiKey,
 };
 use media::{export_gif_clip, PhotoEffects, PhotoWallpaper};
 use renderer::CpuRasterizer;
@@ -1392,13 +1392,23 @@ impl HaemoApp {
 
                         ui.horizontal(|ui| {
                             ui.label("FPS:");
-                            for p in ["saver", "balanced", "smooth", "max"] {
+                            for p in ["saver", "balanced", "smooth", "max", "custom"] {
                                 if ui
                                     .selectable_value(&mut self.settings.fps_profile, p.into(), p)
                                     .changed()
                                 {
                                     changed = true;
                                 }
+                            }
+                            if self.settings.fps_profile == "custom"
+                                && ui
+                                    .add(
+                                        egui::Slider::new(&mut self.settings.custom_fps, 1..=144)
+                                            .suffix(" FPS"),
+                                    )
+                                    .changed()
+                            {
+                                changed = true;
                             }
                         });
 
@@ -1689,7 +1699,7 @@ impl HaemoApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("BG Style:");
             for st in [
                 "sterne", "verlauf", "punkte", "regen", "wellen", "matrix", "leer",
@@ -1707,6 +1717,14 @@ impl HaemoApp {
                 .add(egui::Slider::new(&mut self.engine.layout.bg.dim, 0.1..=1.0))
                 .changed()
             {
+                self.sync_desktop_if_running();
+            }
+            ui.label("C1:");
+            if color_hex_picker(ui, &mut self.engine.layout.bg.color1) {
+                self.sync_desktop_if_running();
+            }
+            ui.label("C2:");
+            if color_hex_picker(ui, &mut self.engine.layout.bg.color2) {
                 self.sync_desktop_if_running();
             }
         });
@@ -1728,37 +1746,133 @@ impl HaemoApp {
 
         ui.separator();
         let mut to_remove = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (idx, tile) in self.engine.layout.tiles.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.selected_tile == Some(idx),
-                            format!("{} ({})", tile.tile_type.display_name(), tile.id),
-                        )
-                        .clicked()
-                    {
-                        self.selected_tile = Some(idx);
-                    }
-                    ui.label("Frame:");
-                    egui::ComboBox::from_id_salt(format!("frame_{idx}"))
-                        .selected_text(&tile.frame)
-                        .show_ui(ui, |ui| {
-                            for f in ["none", "panel", "line", "round", "double", "ascii"] {
-                                ui.selectable_value(&mut tile.frame, f.into(), f);
-                            }
-                        });
-                    ui.add(egui::Slider::new(&mut tile.x, 0.05..=0.95).prefix("x:"));
-                    ui.add(egui::Slider::new(&mut tile.y, 0.05..=0.95).prefix("y:"));
-                    if ui.button("Delete").clicked() {
-                        to_remove = Some(idx);
-                    }
-                });
+        let mut tile_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tiles:");
+            for (idx, tile) in self.engine.layout.tiles.iter().enumerate() {
+                if ui
+                    .selectable_label(
+                        self.selected_tile == Some(idx),
+                        format!("{} ({})", tile.tile_type.display_name(), tile.id),
+                    )
+                    .clicked()
+                {
+                    self.selected_tile = Some(idx);
+                }
             }
         });
+
+        if let Some(idx) = self.selected_tile {
+            if let Some(tile) = self.engine.layout.tiles.get_mut(idx) {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(20, 25, 36))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(44, 52, 70),
+                    ))
+                    .corner_radius(8)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} ({})",
+                                    tile.tile_type.display_name(),
+                                    tile.id
+                                ))
+                                .strong(),
+                            );
+                            ui.label("Color:");
+                            if color_hex_picker(ui, &mut tile.color) {
+                                tile_changed = true;
+                            }
+                            ui.label("Accent:");
+                            if color_hex_picker(ui, &mut tile.accent) {
+                                tile_changed = true;
+                            }
+                            ui.label("Frame:");
+                            egui::ComboBox::from_id_salt(format!("frame_{idx}"))
+                                .selected_text(&tile.frame)
+                                .show_ui(ui, |ui| {
+                                    for f in ["none", "panel", "line", "round", "double", "ascii"] {
+                                        if ui
+                                            .selectable_value(&mut tile.frame, f.into(), f)
+                                            .changed()
+                                        {
+                                            tile_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label("Align:");
+                            egui::ComboBox::from_id_salt(format!("align_{idx}"))
+                                .selected_text(&tile.align)
+                                .show_ui(ui, |ui| {
+                                    for a in ["left", "center", "right"] {
+                                        if ui
+                                            .selectable_value(&mut tile.align, a.into(), a)
+                                            .changed()
+                                        {
+                                            tile_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label("Text:");
+                            egui::ComboBox::from_id_salt(format!("tstyle_{idx}"))
+                                .selected_text(&tile.text_style)
+                                .show_ui(ui, |ui| {
+                                    for ts in
+                                        ["normal", "spaced", "upper", "big", "bigbold", "bigserif"]
+                                    {
+                                        if ui
+                                            .selectable_value(&mut tile.text_style, ts.into(), ts)
+                                            .changed()
+                                        {
+                                            tile_changed = true;
+                                        }
+                                    }
+                                });
+                            if ui.button("Delete Tile").clicked() {
+                                to_remove = Some(idx);
+                            }
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(egui::Slider::new(&mut tile.size, 0.5..=2.5).text("Size"))
+                                .changed()
+                            {
+                                tile_changed = true;
+                            }
+                            if ui
+                                .add(egui::Slider::new(&mut tile.x, 0.05..=0.95).prefix("x:"))
+                                .changed()
+                            {
+                                tile_changed = true;
+                            }
+                            if ui
+                                .add(egui::Slider::new(&mut tile.y, 0.05..=0.95).prefix("y:"))
+                                .changed()
+                            {
+                                tile_changed = true;
+                            }
+                        });
+
+                        if edit_tile_specific_fields(ui, tile) {
+                            tile_changed = true;
+                        }
+                    });
+            }
+        }
         if let Some(idx) = to_remove {
             self.engine.layout.tiles.remove(idx);
-            self.selected_tile = None;
+            self.selected_tile = if self.engine.layout.tiles.is_empty() {
+                None
+            } else {
+                Some(idx.min(self.engine.layout.tiles.len() - 1))
+            };
+            tile_changed = true;
+        }
+        if tile_changed {
             self.sync_desktop_if_running();
         }
         ui.horizontal(|ui| {
@@ -1910,10 +2024,16 @@ impl HaemoApp {
 
             ui.horizontal(|ui| {
                 ui.label("FPS Profile:");
-                for p in ["saver", "balanced", "smooth", "max"] {
+                for p in ["saver", "balanced", "smooth", "max", "custom"] {
                     ui.selectable_value(&mut self.settings.fps_profile, p.into(), p);
                 }
-                ui.label(format!("({} FPS)", self.settings.target_fps()));
+                if self.settings.fps_profile == "custom" {
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.custom_fps, 1..=144).suffix(" FPS"),
+                    );
+                } else {
+                    ui.label(format!("({} FPS)", self.settings.target_fps()));
+                }
             });
 
             ui.add(egui::Slider::new(&mut self.settings.font_size, 8.0..=32.0).text("Font Size"));
@@ -2156,4 +2276,166 @@ impl eframe::App for HaemoApp {
         };
         ctx.request_repaint_after(Duration::from_millis(wait_ms));
     }
+}
+
+fn color_hex_picker(ui: &mut egui::Ui, hex: &mut String) -> bool {
+    let parsed = Rgb::from_hex(hex).unwrap_or(Rgb::WHITE);
+    let mut srgb = [parsed.r, parsed.g, parsed.b];
+    if ui.color_edit_button_srgb(&mut srgb).changed() {
+        *hex = Rgb::new(srgb[0], srgb[1], srgb[2]).to_hex();
+        return true;
+    }
+    false
+}
+
+fn edit_tile_extra_str(ui: &mut egui::Ui, tile: &mut TileSpec, key: &str, label: &str) -> bool {
+    let mut val = tile.get_str(key, "").to_string();
+    ui.label(label);
+    if ui
+        .add(egui::TextEdit::singleline(&mut val).desired_width(170.0))
+        .changed()
+    {
+        tile.extra.insert(key.into(), val.into());
+        return true;
+    }
+    false
+}
+
+fn edit_tile_extra_bool(ui: &mut egui::Ui, tile: &mut TileSpec, key: &str, label: &str) -> bool {
+    let mut val = tile.get_bool(key, false);
+    if ui.checkbox(&mut val, label).changed() {
+        tile.extra.insert(key.into(), val.into());
+        return true;
+    }
+    false
+}
+
+fn edit_tile_extra_i64(
+    ui: &mut egui::Ui,
+    tile: &mut TileSpec,
+    key: &str,
+    label: &str,
+    range: std::ops::RangeInclusive<i64>,
+) -> bool {
+    let mut val = tile.get_i64(key, *range.start());
+    if ui
+        .add(egui::Slider::new(&mut val, range).text(label))
+        .changed()
+    {
+        tile.extra.insert(key.into(), val.into());
+        return true;
+    }
+    false
+}
+
+fn edit_tile_specific_fields(ui: &mut egui::Ui, tile: &mut TileSpec) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| match tile.tile_type {
+        TileType::Clock => {
+            changed |= edit_tile_extra_bool(ui, tile, "h24", "24-hour");
+            changed |= edit_tile_extra_bool(ui, tile, "seconds", "Seconds");
+            let mut st = tile.get_str("style", "block").to_string();
+            ui.label("Style:");
+            egui::ComboBox::from_id_salt("clock_style")
+                .selected_text(&st)
+                .show_ui(ui, |ui| {
+                    for opt in ["block", "segment", "modern", "bold", "mono", "serif"] {
+                        if ui.selectable_value(&mut st, opt.into(), opt).changed() {
+                            tile.extra.insert("style".into(), st.clone().into());
+                            changed = true;
+                        }
+                    }
+                });
+        }
+        TileType::Date => {
+            let mut fmt = tile.get_str("format", "weekdayDate").to_string();
+            ui.label("Format:");
+            egui::ComboBox::from_id_salt("date_fmt")
+                .selected_text(&fmt)
+                .show_ui(ui, |ui| {
+                    for opt in ["long", "weekdayDate", "short", "weekday", "month"] {
+                        if ui.selectable_value(&mut fmt, opt.into(), opt).changed() {
+                            tile.extra.insert("format".into(), fmt.clone().into());
+                            changed = true;
+                        }
+                    }
+                });
+        }
+        TileType::Text => {
+            changed |= edit_tile_extra_str(ui, tile, "text", "Text (| = newline):");
+        }
+        TileType::Notes => {
+            changed |= edit_tile_extra_str(ui, tile, "title", "Title:");
+            changed |= edit_tile_extra_str(ui, tile, "items", "Items (|):");
+            changed |= edit_tile_extra_i64(ui, tile, "width", "Width", 16..=80);
+        }
+        TileType::Countdown => {
+            changed |= edit_tile_extra_str(ui, tile, "label", "Label:");
+            changed |= edit_tile_extra_str(ui, tile, "target", "Target (YYYY-MM-DD):");
+        }
+        TileType::Worldclock => {
+            changed |= edit_tile_extra_str(ui, tile, "cities", "Cities (|):");
+        }
+        TileType::Progress => {
+            changed |= edit_tile_extra_str(ui, tile, "show", "Show (day,year):");
+            let mut st = tile.get_str("style", "blocks").to_string();
+            ui.label("Bar:");
+            egui::ComboBox::from_id_salt("prog_style")
+                .selected_text(&st)
+                .show_ui(ui, |ui| {
+                    for opt in ["blocks", "ascii", "dots"] {
+                        if ui.selectable_value(&mut st, opt.into(), opt).changed() {
+                            tile.extra.insert("style".into(), st.clone().into());
+                            changed = true;
+                        }
+                    }
+                });
+        }
+        TileType::Weather => {
+            changed |= edit_tile_extra_bool(ui, tile, "forecast", "Forecast");
+            let mut unit = tile.get_str("unit", "c").to_string();
+            for u in ["c", "f"] {
+                if ui
+                    .selectable_label(unit == u, u.to_ascii_uppercase())
+                    .clicked()
+                {
+                    unit = u.into();
+                    tile.extra.insert("unit".into(), unit.clone().into());
+                    changed = true;
+                }
+            }
+        }
+        TileType::Pomodoro => {
+            changed |= edit_tile_extra_i64(ui, tile, "work", "Work (m)", 5..=90);
+            changed |= edit_tile_extra_i64(ui, tile, "short", "Short (m)", 1..=30);
+            changed |= edit_tile_extra_i64(ui, tile, "long", "Long (m)", 5..=60);
+            changed |= edit_tile_extra_i64(ui, tile, "rounds", "Rounds", 1..=8);
+        }
+        TileType::Spectrum => {
+            changed |= edit_tile_extra_i64(ui, tile, "bars", "Bars", 8..=64);
+            changed |= edit_tile_extra_i64(ui, tile, "height", "Height", 3..=20);
+        }
+        TileType::Calendar => {
+            let mut ws = tile.get_str("weekStart", "mo").to_string();
+            ui.label("Week start:");
+            for opt in ["mo", "su"] {
+                if ui.selectable_label(ws == opt, opt).clicked() {
+                    ws = opt.into();
+                    tile.extra.insert("weekStart".into(), ws.clone().into());
+                    changed = true;
+                }
+            }
+        }
+        TileType::Nowplaying => {
+            changed |= edit_tile_extra_i64(ui, tile, "width", "Width", 16..=70);
+        }
+        TileType::System => {
+            ui.label(
+                egui::RichText::new("Displays live CPU, RAM, disk, and battery.")
+                    .small()
+                    .weak(),
+            );
+        }
+    });
+    changed
 }
