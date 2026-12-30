@@ -323,9 +323,10 @@ pub enum TrayAction {
 
 /// Re-exports of platform implementations (Win32 on Windows, stubs elsewhere).
 pub use win::{
-    enumerate_monitors, refresh_system_wallpaper, set_dwm_dark_titlebar, virtual_screen, Autostart,
-    DesktopCanvasWindow, DesktopEmbedder, HotkeyManager, MouseTracker, PerfMonitor, SingleInstance,
-    SystemStats, SystemTray, VisibilityWatcher,
+    enumerate_monitors, refresh_system_wallpaper, set_dwm_dark_titlebar, show_and_focus_window,
+    trim_working_set, virtual_screen, Autostart, DesktopCanvasWindow, DesktopEmbedder,
+    HotkeyManager, MouseTracker, PerfMonitor, SingleInstance, SystemStats, SystemTray,
+    VisibilityWatcher,
 };
 
 #[allow(dead_code)]

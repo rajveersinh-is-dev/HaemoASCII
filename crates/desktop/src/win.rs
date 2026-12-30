@@ -32,7 +32,7 @@ mod imp {
     };
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcess, GetProcessTimes, GetSystemTimes,
+        CreateMutexW, GetCurrentProcess, GetProcessTimes, GetSystemTimes, SetProcessWorkingSetSize,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_LBUTTON,
@@ -46,13 +46,13 @@ mod imp {
         FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
         GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LoadIconW, PeekMessageW, PostMessageW,
         PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
-        SetWindowPos, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, WindowFromPoint,
-        GA_ROOT, GWL_EXSTYLE, HICON, HWND_BOTTOM, HWND_MESSAGE, ICONINFO, IDI_APPLICATION,
-        MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-        SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOZORDER, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+        WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HICON, HWND_BOTTOM, HWND_MESSAGE, ICONINFO,
+        IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SMTO_NORMAL, SPIF_SENDCHANGE,
+        SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+        SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     const WM_SPAWN_WORKER: u32 = 0x052C;
@@ -1093,9 +1093,43 @@ mod imp {
     const MENU_NEXT: usize = 1003;
     const MENU_EXIT: usize = 1004;
 
+    /// Ask Windows to trim unused pages from this process's working set.
+    pub fn trim_working_set() {
+        // SAFETY: Passing `usize::MAX, usize::MAX` is the documented Win32 sentinel to trim
+        // the current process's working set safely without restricting future allocations.
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    /// Show, restore, and bring a top-level window handle to the foreground directly via Win32.
+    pub fn show_and_focus_window(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut _);
+        // SAFETY: Checks `IsWindow` before invoking `ShowWindow` / `SetForegroundWindow`.
+        unsafe {
+            if IsWindow(Some(h)).as_bool() {
+                let _ = ShowWindow(h, SW_SHOW);
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
+    type TrayCallback = Box<dyn Fn(crate::TrayAction) + Send + Sync + 'static>;
     static TRAY_TX: OnceLock<Mutex<Option<Sender<crate::TrayAction>>>> = OnceLock::new();
+    static TRAY_CB: OnceLock<Mutex<Option<TrayCallback>>> = OnceLock::new();
 
     fn send_tray_action(action: crate::TrayAction) {
+        if let Some(m) = TRAY_CB.get() {
+            if let Ok(guard) = m.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb(action);
+                }
+            }
+        }
         if let Some(m) = TRAY_TX.get() {
             if let Ok(guard) = m.lock() {
                 if let Some(tx) = guard.as_ref() {
@@ -1214,6 +1248,19 @@ mod imp {
     }
 
     impl SystemTray {
+        /// Spawn the tray icon with a direct callback invoked on the tray thread itself.
+        /// This guarantees tray buttons work instantly even when the main GUI window is hidden.
+        pub fn spawn_with_callback<F>(tooltip: &str, callback: F) -> Result<Self, String>
+        where
+            F: Fn(crate::TrayAction) + Send + Sync + 'static,
+        {
+            let cb_slot = TRAY_CB.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = cb_slot.lock() {
+                *guard = Some(Box::new(callback));
+            }
+            Self::spawn(tooltip)
+        }
+
         pub fn spawn(tooltip: &str) -> Result<Self, String> {
             let (tx, rx) = mpsc::channel();
             let slot = TRAY_TX.get_or_init(|| Mutex::new(None));
@@ -1335,6 +1382,11 @@ mod imp {
 
     impl Drop for SystemTray {
         fn drop(&mut self) {
+            if let Some(m) = TRAY_CB.get() {
+                if let Ok(mut guard) = m.lock() {
+                    *guard = None;
+                }
+            }
             if let Some(m) = TRAY_TX.get() {
                 if let Ok(mut guard) = m.lock() {
                     *guard = None;
@@ -1494,6 +1546,8 @@ mod imp {
     }
 
     pub fn set_dwm_dark_titlebar(_hwnd: isize, _dark: bool) {}
+    pub fn trim_working_set() {}
+    pub fn show_and_focus_window(_hwnd: isize) {}
 
     pub struct DesktopCanvasWindow;
 
@@ -1522,6 +1576,13 @@ mod imp {
     pub struct SystemTray;
 
     impl SystemTray {
+        pub fn spawn_with_callback<F>(tooltip: &str, _callback: F) -> Result<Self, String>
+        where
+            F: Fn(crate::TrayAction) + Send + Sync + 'static,
+        {
+            Self::spawn(tooltip)
+        }
+
         pub fn spawn(_tooltip: &str) -> Result<Self, String> {
             Err("System tray is only supported on Windows".into())
         }

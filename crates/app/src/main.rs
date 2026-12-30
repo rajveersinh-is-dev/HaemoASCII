@@ -9,8 +9,9 @@ use community::{
     DEFAULT_COMMUNITY_INDEX_URL,
 };
 use desktop::{
-    enumerate_monitors, virtual_screen, Autostart, DesktopCanvasWindow, EmbedMode, MouseTracker,
-    PerfMonitor, ScreenSaverArgs, SystemStats, SystemTray, TrayAction, VisibilityWatcher,
+    enumerate_monitors, refresh_system_wallpaper, show_and_focus_window, trim_working_set,
+    virtual_screen, Autostart, DesktopCanvasWindow, EmbedMode, MouseTracker, PerfMonitor,
+    ScreenSaverArgs, SystemStats, SystemTray, TrayAction, VisibilityWatcher,
 };
 use eframe::egui;
 use haemocore::{
@@ -22,6 +23,7 @@ use renderer::CpuRasterizer;
 use settings::{AppSettings, PomodoroState};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -325,6 +327,19 @@ fn main() -> eframe::Result<()> {
         height: 64,
     });
 
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create) = wgpu_options.wgpu_setup {
+        create.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        create.device_descriptor = Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
+            label: Some("HaemoASCII LowMem Device"),
+            required_features: eframe::wgpu::Features::empty(),
+            required_limits: adapter
+                .limits()
+                .using_resolution(eframe::wgpu::Limits::downlevel_defaults()),
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+        });
+    }
+
     let native_options = if is_screensaver {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -332,6 +347,7 @@ fn main() -> eframe::Result<()> {
                 .with_icon(app_icon)
                 .with_fullscreen(true)
                 .with_decorations(false),
+            wgpu_options,
             ..Default::default()
         }
     } else {
@@ -342,6 +358,7 @@ fn main() -> eframe::Result<()> {
                 .with_inner_size([1320.0, 840.0])
                 .with_min_inner_size([980.0, 640.0])
                 .with_visible(!start_in_tray),
+            wgpu_options,
             ..Default::default()
         }
     };
@@ -579,11 +596,16 @@ struct HaemoApp {
     tray: Option<SystemTray>,
     hidden_in_tray: bool,
     allow_exit: bool,
+    tray_restore_flag: Arc<AtomicBool>,
+    tray_exit_flag: Arc<AtomicBool>,
+    tray_pause_flag: Arc<AtomicBool>,
+    tray_next_flag: Arc<AtomicBool>,
+    gallery_hwnd: isize,
 }
 
 impl HaemoApp {
     fn new(
-        _cc: &eframe::CreationContext<'_>,
+        cc: &eframe::CreationContext<'_>,
         settings: AppSettings,
         is_screensaver: bool,
         autostart_desktop: bool,
@@ -593,10 +615,43 @@ impl HaemoApp {
         engine.layout = settings.layout.clone();
         let pet = PetOverlay::new(settings.pet);
         let autostart_enabled = Autostart::is_enabled();
+
+        let tray_restore_flag = Arc::new(AtomicBool::new(false));
+        let tray_exit_flag = Arc::new(AtomicBool::new(false));
+        let tray_pause_flag = Arc::new(AtomicBool::new(false));
+        let tray_next_flag = Arc::new(AtomicBool::new(false));
+
         let tray = if is_screensaver {
             None
         } else {
-            SystemTray::spawn("HaemoASCII").ok()
+            let ctx_cb = cc.egui_ctx.clone();
+            let rf = Arc::clone(&tray_restore_flag);
+            let ef = Arc::clone(&tray_exit_flag);
+            let pf = Arc::clone(&tray_pause_flag);
+            let nf = Arc::clone(&tray_next_flag);
+            SystemTray::spawn_with_callback("HaemoASCII", move |action| match action {
+                TrayAction::OpenGallery => {
+                    rf.store(true, Ordering::SeqCst);
+                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx_cb.request_repaint();
+                }
+                TrayAction::TogglePause => {
+                    pf.store(true, Ordering::SeqCst);
+                    ctx_cb.request_repaint();
+                }
+                TrayAction::NextWallpaper => {
+                    nf.store(true, Ordering::SeqCst);
+                    ctx_cb.request_repaint();
+                }
+                TrayAction::Exit => {
+                    ef.store(true, Ordering::SeqCst);
+                    refresh_system_wallpaper();
+                    std::process::exit(0);
+                }
+            })
+            .ok()
         };
         let mut app = Self {
             settings,
@@ -609,9 +664,9 @@ impl HaemoApp {
             preview_tex: None,
             thumb_cache: HashMap::new(),
             thumb_rast: CpuRasterizer::new(),
-            thumb_grid: CellGrid::new(56, 20),
+            thumb_grid: CellGrid::new(44, 16),
             thumb_engine: SceneEngine::new("matrix"),
-            thumb_budget_remaining: 6,
+            thumb_budget_remaining: 4,
             hovered_card: None,
             hover_anim_time: 1.6,
             pet,
@@ -641,6 +696,11 @@ impl HaemoApp {
             tray,
             hidden_in_tray: start_in_tray,
             allow_exit: false,
+            tray_restore_flag,
+            tray_exit_flag,
+            tray_pause_flag,
+            tray_next_flag,
+            gallery_hwnd: 0,
         };
         if autostart_desktop && !is_screensaver {
             app.apply_to_desktop();
@@ -880,8 +940,10 @@ impl HaemoApp {
             }
             self.thumb_budget_remaining -= 1;
         }
-        if self.thumb_cache.len() >= 128 && !self.thumb_cache.contains_key(id) {
-            self.thumb_cache.clear();
+        if self.thumb_cache.len() >= 24 && !self.thumb_cache.contains_key(id) {
+            if let Some(first_key) = self.thumb_cache.keys().next().cloned() {
+                self.thumb_cache.remove(&first_key);
+            }
         }
         self.thumb_engine.set_wallpaper(id);
         self.thumb_engine.time = if animate_hover {
@@ -1984,7 +2046,7 @@ impl HaemoApp {
 
 impl eframe::App for HaemoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window close button -> minimize/hide to system tray instead of exiting.
+        // Intercept window close button -> release caches, trim RAM, and hide to tray.
         if !self.is_screensaver
             && !self.allow_exit
             && ctx.input(|i| i.viewport().close_requested())
@@ -1993,48 +2055,47 @@ impl eframe::App for HaemoApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_in_tray = true;
+            self.thumb_cache.clear();
+            self.preview_tex = None;
+            self.rast.rgba.clear();
+            self.rast.rgba.shrink_to_fit();
+            self.thumb_rast.rgba.clear();
+            self.thumb_rast.rgba.shrink_to_fit();
+            trim_working_set();
         }
 
-        // Poll native Windows system tray icon / context menu actions.
-        let mut pending_actions = Vec::new();
-        if let Some(tray) = &self.tray {
-            while let Some(action) = tray.try_recv() {
-                pending_actions.push(action);
-            }
+        if self.tray_exit_flag.swap(false, Ordering::SeqCst) {
+            self.allow_exit = true;
+            self.stop_desktop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
-        for action in pending_actions {
-            match action {
-                TrayAction::OpenGallery => {
-                    self.hidden_in_tray = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::TogglePause => {
-                    self.settings.paused = !self.settings.paused;
-                    self.sync_desktop_if_running();
-                }
-                TrayAction::NextWallpaper => {
-                    self.step_playlist(1);
-                }
-                TrayAction::Exit => {
-                    self.allow_exit = true;
-                    self.stop_desktop();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
-                }
+        if self.tray_restore_flag.swap(false, Ordering::SeqCst) {
+            self.hidden_in_tray = false;
+            if self.gallery_hwnd != 0 {
+                show_and_focus_window(self.gallery_hwnd);
             }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.tray_pause_flag.swap(false, Ordering::SeqCst) {
+            self.settings.paused = !self.settings.paused;
+            self.sync_desktop_if_running();
+        }
+        if self.tray_next_flag.swap(false, Ordering::SeqCst) {
+            self.step_playlist(1);
         }
 
         self.poll_live_data();
 
-        // While hidden in tray, skip UI preview rendering so idle CPU stays near 0%.
+        // While hidden in tray, skip UI preview rendering so idle CPU & RAM stay minimal.
         if self.hidden_in_tray {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
 
-        self.thumb_budget_remaining = 6;
+        self.thumb_budget_remaining = 4;
         if !self.settings.paused && self.hovered_card.is_some() {
             self.hover_anim_time +=
                 ctx.input(|i| i.stable_dt.clamp(0.0, 0.05)) * self.settings.speed;
