@@ -2,23 +2,23 @@
 
 A high-performance, native **Rust** remake of [AsciiLive](https://github.com/samet04/AsciiLive) engineered for minimal RAM, CPU, GPU, disk usage, and startup time — with **zero WebView2 / Chromium browser engines** in the core binary.
 
-![Matrix](docs/preview_matrix.png)
+![Matrix](docs/preview_matrix.gif)
 
 ## Real Previews
 
 | Gargantua Black Hole (`schwarzes-loch`) | Mountain Lake (`bergsee`) |
 | :---: | :---: |
-| ![Black Hole](docs/preview_blackhole.png) | ![Bergsee](docs/preview_bergsee.png) |
+| ![Black Hole](docs/preview_blackhole.gif) | ![Bergsee](docs/preview_bergsee.gif) |
 
 | Cherry Blossom (`kirschbluete`) | Synthwave (`synthwave`) |
 | :---: | :---: |
-| ![Kirschbluete](docs/preview_kirschbluete.png) | ![Synthwave](docs/preview_synthwave.png) |
+| ![Kirschbluete](docs/preview_kirschbluete.gif) | ![Synthwave](docs/preview_synthwave.gif) |
 
 | 3D ASCII Torus | 13-Tile Layout Engine (`kacheln`) |
 | :---: | :---: |
-| ![Torus](docs/preview_torus.png) | ![Kacheln](docs/preview_kacheln.png) |
+| ![Torus](docs/preview_torus.gif) | ![Kacheln](docs/preview_kacheln.gif) |
 
-*(All screenshots above were rendered directly by `haemoascii.exe --render-preview <id> <out.png>`.)*
+*(All animated previews above were rendered directly by `haemoascii.exe --render-preview <id> <out.gif>`.)*
 
 ## Features
 

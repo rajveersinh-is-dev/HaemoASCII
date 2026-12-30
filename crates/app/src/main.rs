@@ -286,7 +286,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some((id, out)) = &args.render_preview {
-        if let Err(e) = render_preview_png(id, out) {
+        if let Err(e) = if out.to_ascii_lowercase().ends_with(".gif") {
+            render_preview_gif(id, out)
+        } else {
+            render_preview_png(id, out)
+        } {
             eprintln!("Render error: {e}");
             std::process::exit(1);
         }
@@ -360,6 +364,52 @@ fn render_preview_png(wallpaper_id: &str, out_path: &str) -> Result<(), String> 
     rast.rasterize(&grid, 8, 14, PostEffects::default());
     rast.save_png(std::path::Path::new(out_path))?;
     println!("Saved {out_path} ({}x{})", rast.width, rast.height);
+    Ok(())
+}
+
+fn render_preview_gif(wallpaper_id: &str, out_path: &str) -> Result<(), String> {
+    let mut engine = SceneEngine::new(wallpaper_id);
+    let mut grid = CellGrid::new(96, 32);
+    let live = demo_live_data();
+    let layout = LayoutDoc::default_layout();
+    let mut rast = CpuRasterizer::new();
+    let fx = PostEffects {
+        glow: 0.35,
+        ..Default::default()
+    };
+
+    let frame_count = 36usize;
+    let dt = 0.085_f32;
+    let mut frames = Vec::with_capacity(frame_count);
+    for i in 0..frame_count {
+        engine.time = 1.0 + i as f32 * dt;
+        let mouse = MouseState {
+            x: 0.5 + 0.18 * (i as f32 * 0.17).sin(),
+            y: 0.46 + 0.08 * (i as f32 * 0.22).cos(),
+            inside: true,
+            down: false,
+            click_pulse: 0.0,
+        };
+        if wallpaper_id == "kacheln" {
+            render_layout(&mut grid, &layout, engine.time, &live, &mouse);
+        } else {
+            engine.render(&mut grid, &live, &mouse);
+        }
+        rast.rasterize(&grid, 6, 10, fx);
+        frames.push(rast.rgba.clone());
+    }
+
+    export_gif_clip(
+        std::path::Path::new(out_path),
+        &frames,
+        rast.width,
+        rast.height,
+        75,
+    )?;
+    println!(
+        "Saved {out_path} ({}x{}, {} frames)",
+        rast.width, rast.height, frame_count
+    );
     Ok(())
 }
 
